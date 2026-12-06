@@ -4,7 +4,7 @@
 #
 # Air-gapped installs: bake the providers into the image (terraform providers mirror) and set
 # TF_CLI_ARGS_init=-plugin-dir=/opt/capi/terraform-providers in the JobTemplate env.
-FROM hashicorp/terraform:1.9
+FROM hashicorp/terraform:1.17
 RUN apk add --no-cache bash curl jq coreutils ca-certificates
 COPY images/lib/capi-lib.sh images/lib/cb-lib.sh /usr/local/lib/capi/
 COPY images/terraform/bin/ /usr/local/bin/
