@@ -1,0 +1,63 @@
+# JobTemplate: terraform-apply  (Terraform variant of the dynamic path; alternative to cloudbolt-order)
+#
+# Runs `terraform apply` on a module that creates the VM (default: the SKELETON in
+# examples/images/terraform/module, to adapt to your CloudBolt Terraform provider; or set param module_dir).
+# The module gets the CAPI_* contract as variables (machine_name, machine_uid, cpu, memory_mib, disk_gib,
+# flavor, ... see module/variables.tf) and must output address and vm_id (optional order_id). The Job
+# writes {"addresses":[...],"outputs":{"vmId":..,"address":..}} like cloudbolt-order.
+#
+# STATE (plan section 6): requires spec.state on the JobMachineTemplate, e.g. `state: { size: 100Mi }`; the PVC
+# <machine>-state is mounted at /run/capi/state and holds terraform.tfstate. `clusterctl move` does NOT copy
+# PVC data and a lost management cluster loses it. Therefore the CloudBolt lookup by machine UID is the source
+# of truth and the state file is a convenience: when the state is missing but the VM exists (found by UID),
+# the recipe runs `terraform import` before apply. Make sure your module stores machine_uid on the VM.
+#
+# Credentials: Secret "cloudbolt-credentials" (url, username, password or token) as for cloudbolt-order. They
+# reach both the lookup helper (CB_*) and the provider (map them in the module if names differ).
+#
+# Params (CAPI_PARAM_<NAME>):
+#   module_dir          Terraform module directory in the image (default /opt/capi/terraform/module)
+#   tf_vars_json        JSON object of extra Terraform variables (group, environment, blueprint, ...)
+#   tf_import_address   resource address used for the import by UID (default cloudbolt_vm.this)
+#   hostname, uid_match, server_filter   as in cloudbolt-order (used for the UID lookup)
+#
+#   state: { size: 100Mi }
+#   create:
+#     - { name: order-vm, timeout: 45m, templateRef: { name: terraform-apply } }
+#     - { name: configure, templateRef: { name: ansible-configure } }
+#   delete:
+#     - { name: decommission, timeout: 30m, templateRef: { name: terraform-destroy } }
+#
+# JobTemplates are IMMUTABLE: change = new name (terraform-apply-v2).
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobTemplate
+metadata:
+  name: terraform-apply
+spec:
+  defaultParams:
+    module_dir: /opt/capi/terraform/module
+    tf_import_address: cloudbolt_vm.this
+    uid_match: strict
+  template:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: apply
+              image: ghcr.io/willena/clusterapi-job-provider/examples/terraform:dev
+              imagePullPolicy: IfNotPresent
+              command: ["/usr/local/bin/terraform-apply"]
+              env:
+                - name: CB_URL
+                  valueFrom: {secretKeyRef: {name: cloudbolt-credentials, key: url}}
+                - name: CB_USERNAME
+                  valueFrom: {secretKeyRef: {name: cloudbolt-credentials, key: username, optional: true}}
+                - name: CB_PASSWORD
+                  valueFrom: {secretKeyRef: {name: cloudbolt-credentials, key: password, optional: true}}
+                - name: CB_TOKEN
+                  valueFrom: {secretKeyRef: {name: cloudbolt-credentials, key: token, optional: true}}
+              resources:
+                requests: {cpu: 100m, memory: 128Mi}
+                limits: {memory: 512Mi}

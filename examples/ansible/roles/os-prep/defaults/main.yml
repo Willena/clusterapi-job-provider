@@ -1,0 +1,10 @@
+---
+os_prep_kernel_modules:
+  - overlay
+  - br_netfilter
+os_prep_sysctls:
+  net.ipv4.ip_forward: "1"
+  net.bridge.bridge-nf-call-iptables: "1"
+  net.bridge.bridge-nf-call-ip6tables: "1"
+# Merged over os_prep_sysctls.
+os_prep_extra_sysctls: {}

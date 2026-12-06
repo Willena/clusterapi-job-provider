@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# ansible-reset: pool delete step. Returns the host to a reusable state (kubeadm reset, cleanup).
+# See examples/jobtemplates/ansible-reset.yaml for the params.
+set -euo pipefail
+CAPI_STEP_NAME=ansible-reset
+# shellcheck source=/dev/null
+. "${CAPI_LIB_DIR:-/usr/local/lib/capi}"/capi-lib.sh
+capi_require jq ssh ansible-playbook
+# shellcheck source=/dev/null
+. /usr/local/bin/capi-ssh-setup
+
+capi_log "resetting $SSH_USER@$TARGET:$SSH_PORT"
+capi_wait_ssh
+
+vars_file="$WORK/extra-vars.json"
+jq -n --argjson extra "$(capi_param extra_vars_json '{}')" '$extra' >"$vars_file"
+capi_ansible "$(capi_param playbook reset.yml)" "$vars_file"
+
+capi_emit "$(capi_build_output --output reset=done)"

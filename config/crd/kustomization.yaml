@@ -1,0 +1,15 @@
+# The generated CRDs live in bases/ (written by `make manifests`, do not edit).
+#
+# Every CRD already carries the label cluster.x-k8s.io/v1beta2: v1alpha1 (set by the
+# +kubebuilder:metadata:labels marker on each type), which is how CAPI core resolves the
+# version to use for contract-versioned references. There is a single served version
+# (v1alpha1), so no conversion webhook and no CA injection patch are needed here.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- bases/infrastructure.cluster.x-k8s.io_jobclusters.yaml
+- bases/infrastructure.cluster.x-k8s.io_jobclustertemplates.yaml
+- bases/infrastructure.cluster.x-k8s.io_jobhosts.yaml
+- bases/infrastructure.cluster.x-k8s.io_jobmachines.yaml
+- bases/infrastructure.cluster.x-k8s.io_jobmachinetemplates.yaml
+- bases/infrastructure.cluster.x-k8s.io_jobtemplates.yaml

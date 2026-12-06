@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Sourced by terraform-apply and terraform-destroy.
+#
+# State lives on the per-machine PVC (/run/capi/state, JobMachineTemplate.spec.template.spec.state).
+# plan section 6: that PVC is NOT copied by `clusterctl move` and is lost with the management cluster.
+# The CloudBolt lookup by machine UID is therefore the source of truth: when the state is missing but
+# the VM exists, we `terraform import` it (apply) or decommission it directly (destroy).
+
+STATE_DIR="$(capi_state_dir)"
+[ -n "$STATE_DIR" ] || capi_die "/run/capi/state is not mounted: set spec.state on the JobMachineTemplate (Terraform needs persistent state)"
+MODULE_DIR="$(capi_param module_dir /opt/capi/terraform/module)"
+IMPORT_ADDR="$(capi_param tf_import_address cloudbolt_vm.this)"
+export TF_DATA_DIR="$STATE_DIR/.terraform"
+export TF_IN_AUTOMATION=1
+export TF_INPUT=0
+STATE_FILE="$STATE_DIR/terraform.tfstate"
+VARS_FILE="$STATE_DIR/terraform.tfvars.json"
+
+# tf ARGS...: terraform in the module dir.
+tf() { terraform -chdir="$MODULE_DIR" "$@"; }
+
+# Variables of the module: the CAPI_* contract plus the free-form tf_vars_json param.
+write_tf_vars() {
+  jq -n \
+    --arg name "$CAPI_MACHINE_NAME" --arg uid "$CAPI_MACHINE_UID" --arg cluster "${CAPI_CLUSTER_NAME:-}" \
+    --arg role "${CAPI_ROLE:-}" --arg fd "${CAPI_FAILURE_DOMAIN:-}" --arg flavor "${CAPI_FLAVOR:-}" \
+    --arg cpu "${CAPI_RESOURCES_CPU:-}" --arg mem "${CAPI_RESOURCES_MEMORY_MIB:-}" --arg disk "${CAPI_RESOURCES_DISK_GIB:-}" \
+    --arg extra "${CAPI_RESOURCES_EXTRA_DISKS:-[]}" --argjson more "$(capi_param tf_vars_json '{}')" '
+    {machine_name: $name, machine_uid: $uid, cluster_name: $cluster, role: $role, failure_domain: $fd,
+     flavor: $flavor, cpu: $cpu, memory_mib: $mem, disk_gib: $disk, extra_disks_json: $extra} + $more' >"$VARS_FILE"
+}
+
+tf_init() { tf init -input=false -no-color; }
+
+# state_has_resources: true when the state file lists at least one resource.
+state_has_resources() {
+  [ -s "$STATE_FILE" ] && [ "$(tf state list -state="$STATE_FILE" 2>/dev/null | wc -l)" -gt 0 ]
+}
+
+# import_by_uid: state is missing but the VM exists in CloudBolt (found by UID): import it.
+import_by_uid() {
+  local server rc=0 id
+  server="$(cb_find_server)" || rc=$?
+  [ "$rc" -ne 2 ] || capi_die "cannot query CloudBolt"
+  if [ "$rc" -eq 0 ]; then
+    id="$(jq -r .id <<<"$server")"
+    capi_log "no Terraform state but VM $id exists for this machine: importing it as $IMPORT_ADDR"
+    tf import -state="$STATE_FILE" -var-file="$VARS_FILE" -no-color "$IMPORT_ADDR" "$id"
+    return 0
+  fi
+  return 1
+}

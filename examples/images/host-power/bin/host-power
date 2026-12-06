@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# host-power on|off: power a pool host on or off through its BMC. Idempotent: the current power state
+# is read first, so a retried or repeated step does nothing when the host is already in the wanted state.
+# See examples/jobtemplates/host-power-on.yaml and host-power-off.yaml for the params.
+#
+# on  : power on (if needed), wait for the power state, then wait for the SSH port so that the next
+#       step (ansible-configure) finds a booted host.
+# off : ask the OS for a clean shutdown (ACPI), wait up to graceful_timeout_seconds, then cut the power.
+#
+# Backends (param backend). Each one is a set of functions <backend>_init, _state, _on, _shutdown and
+# _force_off: to support a hypervisor (govc, a CloudBolt power action...) add a set and install its CLI
+# in the image, nothing else changes.
+#   redfish (default)  DMTF Redfish REST API: ComputerSystem.Reset with ResetType On / GracefulShutdown / ForceOff
+#   ipmi               ipmitool lanplus: chassis power on / soft / off
+#
+# BMC address: param bmc_address | host var bmc_address (JobHost.spec.vars).
+# BMC credentials, from the JobHost credentials Secret (/run/capi/host-credentials), keys:
+#   bmc-username, bmc-password, and optionally bmc-ca.crt (Redfish TLS). The username can also come from the
+#   param or host var bmc_username.
+set -euo pipefail
+
+action="${1:-}"
+case "$action" in
+  on | off) ;;
+  *) echo "usage: host-power on|off" >&2; exit 2 ;;
+esac
+CAPI_STEP_NAME="host-power-$action"
+# shellcheck source=/dev/null
+. "${CAPI_LIB_DIR:-/usr/local/lib/capi}"/capi-lib.sh
+capi_require jq
+
+POLL="${POWER_POLL_INTERVAL:-5}"
+CRED_DIR="${CAPI_HOST_CREDENTIALS_DIR:-/run/capi/host-credentials}"
+backend="$(capi_param backend redfish)"
+
+umask 077
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+cred() { # KEY: contents of a key of the credentials Secret, empty when absent
+  if [ -r "$CRED_DIR/$1" ]; then cat "$CRED_DIR/$1"; fi
+}
+
+BMC_ADDR="$(capi_first "$(capi_param bmc_address)" "$(capi_host_var bmc_address)")"
+[ -n "$BMC_ADDR" ] || capi_die "no BMC address: set the host var bmc_address on the JobHost, or the bmc_address param"
+BMC_USER="$(capi_first "$(capi_param bmc_username)" "$(capi_host_var bmc_username)" "$(cred bmc-username)")"
+BMC_PASS="$(cred bmc-password)"
+[ -n "$BMC_USER" ] && [ -n "$BMC_PASS" ] ||
+  capi_die "no BMC credentials: the host credentials Secret needs the keys bmc-username and bmc-password"
+
+# ---- redfish ----------------------------------------------------------------------------------------
+
+redfish_init() {
+  capi_require curl
+  local u p
+  u="$(printf '%s' "$BMC_USER" | sed 's/[\\"]/\\&/g')"
+  p="$(printf '%s' "$BMC_PASS" | sed 's/[\\"]/\\&/g')"
+  printf 'user = "%s:%s"\n' "$u" "$p" >"$WORK/curlrc" # keeps the password out of the process list
+  case "$BMC_ADDR" in
+    http://* | https://*) RF_BASE="${BMC_ADDR%/}" ;;
+    *) RF_BASE="https://$BMC_ADDR" ;;
+  esac
+  RF_SYSTEM="$(capi_param redfish_system)"
+  if [ -z "$RF_SYSTEM" ]; then
+    RF_SYSTEM="$(rf_curl GET /redfish/v1/Systems | jq -r '.Members[0]["@odata.id"] // empty')" ||
+      capi_die "cannot list the Redfish systems of $BMC_ADDR"
+    [ -n "$RF_SYSTEM" ] || capi_die "no Redfish system found on $BMC_ADDR: set the redfish_system param"
+  fi
+}
+
+# rf_curl METHOD PATH [JSON_BODY]
+rf_curl() {
+  local args
+  args=(-sS --fail-with-body --max-time "$(capi_param http_timeout_seconds 30)" -X "$1" -H "Accept: application/json" -K "$WORK/curlrc")
+  [ "$(capi_param bmc_insecure false)" != true ] || args+=(-k)
+  [ ! -r "$CRED_DIR/bmc-ca.crt" ] || args+=(--cacert "$CRED_DIR/bmc-ca.crt")
+  [ -z "${3:-}" ] || args+=(-H "Content-Type: application/json" --data "$3")
+  curl "${args[@]}" "$RF_BASE$2"
+}
+
+redfish_state() { # on | off | poweringon | poweringoff | unknown
+  local out
+  out="$(rf_curl GET "$RF_SYSTEM")" || return 1
+  jq -r '(.PowerState // "unknown") | ascii_downcase' <<<"$out"
+}
+
+redfish_reset() { # RESET_TYPE
+  local out target
+  out="$(rf_curl GET "$RF_SYSTEM")" || return 1
+  target="$(jq -r '.Actions["#ComputerSystem.Reset"].target // empty' <<<"$out")"
+  [ -n "$target" ] || target="$RF_SYSTEM/Actions/ComputerSystem.Reset"
+  rf_curl POST "$target" "$(jq -nc --arg t "$1" '{ResetType: $t}')" >/dev/null
+}
+
+redfish_on() { redfish_reset On; }
+redfish_shutdown() { redfish_reset GracefulShutdown; }
+redfish_force_off() { redfish_reset ForceOff; }
+
+# ---- ipmi -------------------------------------------------------------------------------------------
+
+ipmi_init() { capi_require ipmitool; }
+
+ipmi() {
+  IPMI_PASSWORD="$BMC_PASS" ipmitool -I lanplus -H "$BMC_ADDR" -p "$(capi_param ipmi_port 623)" -U "$BMC_USER" -E "$@"
+}
+
+ipmi_state() {
+  local out
+  out="$(ipmi chassis power status)" || return 1
+  case "$(printf '%s' "$out" | tr '[:upper:]' '[:lower:]')" in
+    *"power is on"*) echo on ;;
+    *"power is off"*) echo off ;;
+    *) echo unknown ;;
+  esac
+}
+
+ipmi_on() { ipmi chassis power on >/dev/null; }
+ipmi_shutdown() { ipmi chassis power soft >/dev/null; }
+ipmi_force_off() { ipmi chassis power off >/dev/null; }
+
+# ---- common -----------------------------------------------------------------------------------------
+
+case "$backend" in
+  redfish | ipmi) ;;
+  *) capi_die "unknown backend '$backend' (redfish | ipmi)" ;;
+esac
+
+power_state() {
+  local s
+  s="$(capi_retry 3 "$POLL" "${backend}_state")" || capi_die "cannot read the power state from $BMC_ADDR ($backend)"
+  printf '%s' "$s"
+}
+
+# wait_state WANT SECONDS: poll until the power state is WANT.
+wait_state() {
+  local want="$1" deadline s
+  deadline=$(( $(date +%s) + $2 ))
+  while true; do
+    s="$(power_state)"
+    [ "$s" != "$want" ] || return 0
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      capi_log "power state is '$s', wanted '$want'"
+      return 1
+    fi
+    sleep "$POLL"
+  done
+}
+
+tcp_open() { # HOST PORT
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 5 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$1" "$2" 2>/dev/null
+  else
+    bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$1" "$2" 2>/dev/null
+  fi
+}
+
+# wait_boot: wait for the SSH port of the host (boot_wait_seconds, 0 to skip).
+wait_boot() {
+  local target port wait deadline
+  wait="$(capi_param boot_wait_seconds 600)"
+  target="$(capi_first "$(capi_param target_address)" "${CAPI_HOST_ADDRESS:-}")"
+  port="$(capi_param ssh_port 22)"
+  if [ "$wait" -le 0 ] || [ -z "$target" ]; then
+    capi_log "not waiting for the host to boot"
+    return 0
+  fi
+  deadline=$(( $(date +%s) + wait ))
+  until tcp_open "$target" "$port"; do
+    [ "$(date +%s)" -lt "$deadline" ] || capi_die "$target:$port not reachable ${wait}s after power on"
+    capi_log "waiting for $target:$port"
+    sleep "$POLL"
+  done
+  capi_log "$target:$port is reachable"
+}
+
+"${backend}_init"
+state="$(power_state)"
+capi_log "$backend $BMC_ADDR: power state is $state"
+
+case "$action" in
+  on)
+    case "$state" in
+      on | poweringon) capi_log "already on" ;;
+      *)
+        if [ "$state" = poweringoff ]; then wait_state off 120 || true; fi
+        "${backend}_on" || capi_die "power on request failed"
+        ;;
+    esac
+    wait_state on "$(capi_param power_timeout_seconds 120)" || capi_die "the host did not power on"
+    wait_boot
+    ;;
+  off)
+    if [ "$state" = off ]; then
+      capi_log "already off"
+    else
+      off=false
+      graceful="$(capi_param graceful_timeout_seconds 300)"
+      if [ "$state" != poweringoff ] && [ "$graceful" -gt 0 ]; then
+        "${backend}_shutdown" || capi_log "graceful shutdown request failed"
+      fi
+      if [ "$graceful" -gt 0 ] && wait_state off "$graceful"; then off=true; fi
+      if [ "$off" != true ]; then
+        capi_log "forcing the power off"
+        "${backend}_force_off" || capi_die "power off request failed"
+        wait_state off "$(capi_param power_timeout_seconds 120)" || capi_die "the host did not power off"
+      fi
+    fi
+    ;;
+esac
+
+capi_emit "$(capi_build_output --output power="$action" --output backend="$backend")"

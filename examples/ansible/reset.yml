@@ -1,0 +1,75 @@
+---
+# Return a pool host to a clean, reusable state. Run by the `ansible-reset` recipe (pool delete step).
+# Idempotent: every task tolerates the absence of what it removes.
+#
+# It undoes what the bootstrap data (kubeadm) did, and what the node-identity / bootstrap-data roles
+# wrote. It keeps the packages and the OS preparation, so the next claim is fast.
+- name: Reset the host
+  hosts: all
+  become: true
+  gather_facts: true
+  vars:
+    capi_kubelet_defaults_file: "{{ '/etc/default/kubelet' if ansible_os_family == 'Debian' else '/etc/sysconfig/kubelet' }}"
+  tasks:
+    - name: kubeadm reset
+      ansible.builtin.shell: |
+        if command -v kubeadm >/dev/null 2>&1; then
+          kubeadm reset -f --cri-socket unix:///run/containerd/containerd.sock || true
+        fi
+      changed_when: true
+
+    - name: Stop and disable kubelet
+      ansible.builtin.systemd:
+        name: kubelet
+        state: stopped
+        enabled: false
+      failed_when: false
+
+    - name: Remove all remaining containers
+      ansible.builtin.shell: |
+        if command -v crictl >/dev/null 2>&1; then
+          crictl --runtime-endpoint unix:///run/containerd/containerd.sock rm -fa || true
+        fi
+      changed_when: false
+
+    - name: Remove Kubernetes state
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/kubernetes
+        - /var/lib/kubelet
+        - /var/lib/etcd
+        - /etc/cni/net.d
+        - /var/lib/cni
+        - /run/kubeadm
+        - /run/cluster-api
+        - /var/lib/capi
+        - /etc/cloud/cloud.cfg.d/99-capi-datasource.cfg
+        - /var/lib/cloud/seed/nocloud
+
+    - name: Remove the provider-id and extra args written by node-identity
+      ansible.builtin.file:
+        path: "{{ capi_kubelet_defaults_file }}"
+        state: absent
+
+    - name: Remove CNI network interfaces
+      ansible.builtin.shell: |
+        for i in $(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -E '^(cni0|flannel\.1|cali.*|vxlan\.calico|tunl0|weave|kube-ipvs0|cilium_.*|lxc.*)$' || true); do
+          ip link delete "$i" || true
+        done
+      changed_when: false
+
+    - name: Flush iptables rules left by kube-proxy and CNI
+      ansible.builtin.shell: |
+        for t in filter nat mangle raw; do iptables -t "$t" -F || true; iptables -t "$t" -X || true; done
+        if command -v ip6tables >/dev/null 2>&1; then
+          for t in filter nat mangle raw; do ip6tables -t "$t" -F || true; ip6tables -t "$t" -X || true; done
+        fi
+        if command -v ipvsadm >/dev/null 2>&1; then ipvsadm --clear || true; fi
+      changed_when: false
+
+    - name: Reset cloud-init so the next claim runs it again
+      ansible.builtin.shell: |
+        if command -v cloud-init >/dev/null 2>&1; then cloud-init clean --logs || true; fi
+      changed_when: false

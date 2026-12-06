@@ -1,0 +1,17 @@
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobClusterTemplate
+metadata:
+  name: sample
+spec:
+  template:
+    spec:
+      failureDomains:
+      - name: dc-a
+        controlPlane: true
+      - name: dc-b
+        controlPlane: true
+      create:
+      - name: reserve-vip
+        timeout: 10m
+        templateRef:
+          name: sample-step

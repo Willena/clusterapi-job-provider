@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# fake-infra-order: "order a VM" as a kind node container. CI only: it needs the Docker socket.
+#
+# Idempotent: the container is looked up by the label capi-machine-uid=<machine UID>. Re-running
+# the Job after a crash reuses the container and resumes the bootstrap data at the first action
+# that did not finish (see lib/cloud-config-to-sh.py).
+#
+# Params (CAPI_PARAM_*): k8s_version (required, e.g. v1.31.4), network (default kind), node_image,
+# control_plane_vip, ignore_preflight_errors, ready_timeout_seconds, bootstrap_timeout_seconds.
+set -euo pipefail
+CAPI_STEP_NAME=fake-infra-order
+# shellcheck source=/dev/null
+. "${CAPI_LIB_DIR:-/usr/local/lib/capi}"/capi-lib.sh
+capi_require docker jq python3
+: "${CAPI_MACHINE_NAME:?}" "${CAPI_MACHINE_UID:?}" "${CAPI_PROVIDER_ID:?}"
+
+name="$CAPI_MACHINE_NAME"
+uid="$CAPI_MACHINE_UID"
+network="$(capi_param network kind)"
+k8s_version="$(capi_param k8s_version)"
+image="$(capi_first "$(capi_param node_image)" "kindest/node:${k8s_version}")"
+[ -n "$k8s_version$(capi_param node_image)" ] || capi_die "param k8s_version (or node_image) is required"
+
+find_container() {
+  docker ps -aq --filter "label=capi-machine-uid=$uid" | head -n1
+}
+
+cid="$(find_container)"
+if [ -z "$cid" ]; then
+  # A container with the same name but another UID is a leftover of a previous machine: do not adopt it.
+  if docker inspect "$name" >/dev/null 2>&1; then
+    capi_die "container $name exists but does not belong to machine $uid"
+  fi
+  capi_log "creating node container $name from $image on network $network"
+  # Same settings as kind / the CAPI docker provider for a kindest/node image.
+  cid="$(docker run -d --name "$name" --hostname "$name" \
+    --network "$network" \
+    --privileged --cgroupns=private \
+    --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+    --tmpfs /tmp --tmpfs /run \
+    --volume /var --volume /lib/modules:/lib/modules:ro \
+    --label "capi-machine-uid=$uid" --label "capi-machine-name=$name" \
+    --label "capi-cluster-name=${CAPI_CLUSTER_NAME:-}" --label "capi-role=${CAPI_ROLE:-}" \
+    -e KUBECONFIG=/etc/kubernetes/admin.conf \
+    "$image")" || capi_die "docker run failed"
+else
+  capi_log "node container ${cid:0:12} already exists for machine $uid"
+  if [ "$(docker inspect -f '{{.State.Running}}' "$cid")" != true ]; then
+    docker start "$cid" >/dev/null
+  fi
+fi
+
+dexec() { docker exec "$cid" "$@"; }
+
+# Wait for systemd (multi-user target) and containerd, like the CAPI docker provider does.
+deadline=$(( $(date +%s) + $(capi_param ready_timeout_seconds 180) ))
+until docker logs "$cid" 2>&1 | grep -qE 'Reached target .*Multi-User System' && dexec crictl ps >/dev/null 2>&1; do
+  [ "$(date +%s)" -lt "$deadline" ] || capi_die "node container not ready after the timeout"
+  sleep 2
+done
+
+address="$(docker inspect -f "{{(index .NetworkSettings.Networks \"$network\").IPAddress}}" "$cid")"
+[ -n "$address" ] || capi_die "container has no address on network $network"
+
+# kubelet provider ID, node labels and taints (the kind node unit reads /etc/default/kubelet; kubeadm does not overwrite it).
+# The API validates labels and taints to [A-Za-z0-9._/=:,-], so they are safe inside single quotes.
+kargs="--provider-id=$CAPI_PROVIDER_ID"
+[ -z "${CAPI_NODE_LABELS:-}" ] || kargs+=" --node-labels=$CAPI_NODE_LABELS"
+[ -z "${CAPI_NODE_TAINTS:-}" ] || kargs+=" --register-with-taints=$CAPI_NODE_TAINTS"
+dexec bash -c "printf 'KUBELET_EXTRA_ARGS=%s\n' '$kargs' > /etc/default/kubelet"
+
+# Control-plane endpoint without a load balancer or kube-vip: the cluster's reserved VIP is added as a
+# secondary address of the (single) control-plane node. See docs/ and test/e2e/README.md.
+vip="$(capi_param control_plane_vip)"
+if [ -n "$vip" ] && [ "${CAPI_ROLE:-}" = control-plane ]; then
+  dexec bash -c "ip addr show dev eth0 | grep -q ' $vip/' || ip addr add $vip/32 dev eth0"
+fi
+
+# Deliver and run the bootstrap data without cloud-init.
+if [ "$(dexec bash -c 'test -e /var/lib/capi/bootstrap/all.done && echo yes || echo no')" = yes ]; then
+  capi_log "bootstrap data already applied"
+else
+  [ -r /run/capi/bootstrap/value ] || capi_die "/run/capi/bootstrap/value is missing"
+  fmt="$(cat /run/capi/bootstrap/format 2>/dev/null || echo cloud-config)"
+  [ "$fmt" = cloud-config ] || capi_die "bootstrap format '$fmt' is not supported (cloud-config only)"
+  python3 /usr/local/lib/capi/cloud-config-to-sh.py --docker-compat \
+    --ignore-preflight-errors "$(capi_param ignore_preflight_errors \
+      'SystemVerification,Swap,FileContent--proc-sys-net-bridge-bridge-nf-call-iptables')" \
+    /run/capi/bootstrap/value >/tmp/bootstrap.sh
+  docker cp /tmp/bootstrap.sh "$cid:/tmp/capi-bootstrap.sh"
+  capi_log "running the bootstrap data in $name"
+  timeout "$(capi_param bootstrap_timeout_seconds 1200)" docker exec "$cid" bash /tmp/capi-bootstrap.sh ||
+    capi_die "bootstrap data failed (re-run resumes at the failed action)"
+fi
+
+capi_emit "$(capi_build_output --address "$address" --address-type Hostname "$name" \
+  --output "containerId=$cid" --output "address=$address" --output "network=$network")"

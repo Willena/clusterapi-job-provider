@@ -1,0 +1,4 @@
+---
+# Set to false when containerd is baked in the image and configured elsewhere.
+containerd_manage: true
+containerd_package: "{{ 'containerd' if ansible_os_family == 'Debian' else 'containerd.io' }}"

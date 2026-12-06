@@ -1,0 +1,51 @@
+# JobTemplate: cloudbolt-decommission  (REST API variant of the dynamic delete step)
+#
+# Deletes the VM of a machine. Idempotent and tolerant of partial state, as every delete step must be
+# (plan section 9: a delete can start while the create Job is still running):
+#   - an order for this machine still in flight (create cancelled midway) is awaited first, so its VM does not
+#     appear after we looked and leak;
+#   - the server is found by the vmId output of the order step (CAPI_OUTPUT_ORDER_VM_VMID with the default step
+#     name), otherwise by machine UID;
+#   - no server, or a server already HISTORICAL, is success.
+#
+# Credentials, lookup and polling params: same as cloudbolt-order (Secret "cloudbolt-credentials", uid_match,
+# server_filter, poll_timeout_seconds ...). Additional param:
+#   order_step   name of the create step that produced the vmId output (default order-vm)
+#   group        optional; by default the group of the server is used for the decommission order
+#
+#   delete:
+#     - { name: decommission, timeout: 30m, templateRef: { name: cloudbolt-decommission } }
+#
+# JobTemplates are IMMUTABLE: change = new name (cloudbolt-decommission-v2).
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobTemplate
+metadata:
+  name: cloudbolt-decommission
+spec:
+  defaultParams:
+    order_step: order-vm
+    uid_match: strict
+    poll_timeout_seconds: "1500"
+  template:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: decommission
+              image: ghcr.io/willena/clusterapi-job-provider/examples/cloudbolt:dev
+              imagePullPolicy: IfNotPresent
+              command: ["/usr/local/bin/cloudbolt-decommission"]
+              env:
+                - name: CB_URL
+                  valueFrom: {secretKeyRef: {name: cloudbolt-credentials, key: url}}
+                - name: CB_USERNAME
+                  valueFrom: {secretKeyRef: {name: cloudbolt-credentials, key: username, optional: true}}
+                - name: CB_PASSWORD
+                  valueFrom: {secretKeyRef: {name: cloudbolt-credentials, key: password, optional: true}}
+                - name: CB_TOKEN
+                  valueFrom: {secretKeyRef: {name: cloudbolt-credentials, key: token, optional: true}}
+              resources:
+                requests: {cpu: 50m, memory: 64Mi}
+                limits: {memory: 256Mi}

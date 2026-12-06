@@ -1,0 +1,46 @@
+# JobTemplate: terraform-destroy  (delete step matching terraform-apply)
+#
+# Idempotent and tolerant of lost state (plan section 6: the CloudBolt lookup by machine UID is the source of
+# truth, the state PVC is a convenience):
+#   state present             -> terraform destroy
+#   state lost, VM exists     -> import it by UID, then terraform destroy
+#   VM still found afterwards -> decommissioned through the CloudBolt API
+#   nothing found             -> success
+# The state PVC is deleted by the controller only after the delete steps finish, so destroy normally finds it.
+#
+# Same params and credentials as terraform-apply. Requires spec.state on the JobMachineTemplate.
+#
+# JobTemplates are IMMUTABLE: change = new name (terraform-destroy-v2).
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobTemplate
+metadata:
+  name: terraform-destroy
+spec:
+  defaultParams:
+    module_dir: /opt/capi/terraform/module
+    tf_import_address: cloudbolt_vm.this
+    uid_match: strict
+    poll_timeout_seconds: "1500"
+  template:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: destroy
+              image: ghcr.io/willena/clusterapi-job-provider/examples/terraform:dev
+              imagePullPolicy: IfNotPresent
+              command: ["/usr/local/bin/terraform-destroy"]
+              env:
+                - name: CB_URL
+                  valueFrom: {secretKeyRef: {name: cloudbolt-credentials, key: url}}
+                - name: CB_USERNAME
+                  valueFrom: {secretKeyRef: {name: cloudbolt-credentials, key: username, optional: true}}
+                - name: CB_PASSWORD
+                  valueFrom: {secretKeyRef: {name: cloudbolt-credentials, key: password, optional: true}}
+                - name: CB_TOKEN
+                  valueFrom: {secretKeyRef: {name: cloudbolt-credentials, key: token, optional: true}}
+              resources:
+                requests: {cpu: 100m, memory: 128Mi}
+                limits: {memory: 512Mi}

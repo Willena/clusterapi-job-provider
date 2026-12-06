@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# curl shim for the host-power selftest: a one-system Redfish BMC whose power state lives in $FAKE_BMC_STATE.
+# FAKE_BMC_IGNORE_GRACEFUL=1: GracefulShutdown is accepted but the "OS" never shuts down.
+method=GET data="" rc=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  case "${args[$i]}" in
+    -X) method="${args[$((i + 1))]}" ;;
+    --data) data="${args[$((i + 1))]}" ;;
+    -K) rc="${args[$((i + 1))]}" ;;
+  esac
+done
+url="${args[$((${#args[@]} - 1))]}"
+path="/${url#*://*/}"
+log="$FAKE_BMC_STATE.log"
+echo "$method $url $data" >>"$log"
+[ -z "$rc" ] || [ "$(cat "$rc")" = 'user = "admin:s3\"cret"' ] || { echo "401 unexpected credentials: $(cat "$rc")" >&2; exit 22; }
+case "$method $path" in
+  "GET /redfish/v1/Systems")
+    echo '{"Members":[{"@odata.id":"/redfish/v1/Systems/1"}]}' ;;
+  "GET /redfish/v1/Systems/1")
+    printf '{"PowerState":"%s","Actions":{"#ComputerSystem.Reset":{"target":"/redfish/v1/Systems/1/Actions/ComputerSystem.Reset"}}}\n' "$(cat "$FAKE_BMC_STATE")" ;;
+  "POST /redfish/v1/Systems/1/Actions/ComputerSystem.Reset")
+    case "$data" in
+      *'"On"'*) echo On >"$FAKE_BMC_STATE" ;;
+      *GracefulShutdown*) [ "${FAKE_BMC_IGNORE_GRACEFUL:-}" = 1 ] || echo Off >"$FAKE_BMC_STATE" ;;
+      *ForceOff*) echo Off >"$FAKE_BMC_STATE" ;;
+      *) echo "400 unknown reset type" >&2; exit 22 ;;
+    esac
+    echo '{}' ;;
+  *) echo "404 $method $path" >&2; exit 22 ;;
+esac

@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# cloudbolt-order: create a VM through the CloudBolt REST API. Idempotent: the machine UID is the key.
+#
+# 1. a server carrying this machine's UID already exists            -> reuse it
+# 2. an order carrying the UID is already running (previous attempt) -> wait for it
+# 3. otherwise submit one order
+# then wait for the server to have an IP address and write the step output.
+set -euo pipefail
+CAPI_STEP_NAME=cloudbolt-order
+# shellcheck source=/dev/null
+. "${CAPI_LIB_DIR:-/usr/local/lib/capi}"/capi-lib.sh
+# shellcheck source=/dev/null
+. "${CAPI_LIB_DIR:-/usr/local/lib/capi}"/cb-lib.sh
+
+capi_require curl jq
+: "${CAPI_MACHINE_UID:?}" "${CAPI_MACHINE_NAME:?}"
+cb_login
+
+server=""
+rc=0
+server="$(cb_find_server)" || rc=$?
+[ "$rc" -le 1 ] || capi_die "cannot query CloudBolt"
+
+order_id=""
+if [ "$rc" -eq 0 ]; then
+  capi_log "server for machine $CAPI_MACHINE_UID already exists: $(jq -r .id <<<"$server")"
+else
+  if order_id="$(cb_find_inflight_order)"; then
+    capi_log "order $order_id for this machine is already in flight, waiting for it"
+  else
+    order_id=""
+    body="$(cb_order_json)"
+    capi_log "submitting order"
+    resp="$(cb_api POST /api/v2/orders/ "$body")" || capi_die "order submission failed"
+    order_id="$(cb_order_id "$resp")"
+    [ -n "$order_id" ] || capi_die "order response has no id: ${resp:0:300}"
+    state="$(capi_state_dir)"
+    if [ -n "$state" ]; then printf '%s' "$order_id" >"$state/cloudbolt-order-id"; fi
+    capi_log "order $order_id submitted"
+  fi
+  cb_wait_order "$order_id" || capi_die "order $order_id did not succeed"
+fi
+
+# The server record can lag behind the order, and the IP address behind the server.
+deadline=$(( $(date +%s) + $(capi_param address_timeout_seconds 600) ))
+address=""
+while true; do
+  rc=0
+  server="$(cb_find_server)" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    address="$(jq -r --arg f "$(capi_param ip_field ip)" '.[$f] // empty' <<<"$server")"
+    [ -z "$address" ] || break
+  fi
+  [ "$(date +%s)" -lt "$deadline" ] || capi_die "server has no address after the timeout"
+  capi_log "waiting for the server and its IP address"
+  sleep "$CB_POLL_INTERVAL"
+done
+
+vm_id="$(jq -r '.id' <<<"$server")"
+args=(--address "$address" --output "vmId=$vm_id" --output "address=$address" --output "hostname=$(cb_hostname)")
+[ -z "$order_id" ] || args+=(--output "orderId=$order_id")
+
+# Observed size, when the server reports it (CloudBolt may round to its own tiers).
+cpu="$(jq -r '.cpu_cnt // empty' <<<"$server")"
+mem="$(jq -r '.mem_size // empty' <<<"$server")"
+disk="$(jq -r '.disk_size // empty' <<<"$server")"
+[ -z "$cpu" ] || args+=(--cpu "$cpu")
+[ -z "$mem" ] || args+=(--memory "${mem}Gi")
+[ -z "$disk" ] || args+=(--disk "${disk}Gi")
+
+capi_emit "$(capi_build_output "${args[@]}")"

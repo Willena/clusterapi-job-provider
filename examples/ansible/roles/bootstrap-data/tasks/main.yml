@@ -1,0 +1,73 @@
+---
+# Delivery only: this role never runs kubeadm itself, the bootstrap data (from CABPK) does.
+- name: Bootstrap data
+  when: bootstrap_method != 'none'
+  block:
+    - name: State directory
+      ansible.builtin.file:
+        path: /var/lib/capi
+        state: directory
+        mode: "0700"
+
+    - name: Was the bootstrap data already applied for this machine?
+      ansible.builtin.stat:
+        path: "/var/lib/capi/bootstrap-{{ capi_machine_uid }}.done"
+      register: bootstrap_done
+
+    - name: Runner method
+      when: bootstrap_method == 'runner' and not bootstrap_done.stat.exists
+      block:
+        - name: Copy the generated bootstrap script
+          ansible.builtin.copy:
+            src: "{{ bootstrap_script_local }}"
+            dest: /var/lib/capi/bootstrap.sh
+            mode: "0700"
+
+        - name: Run it (finished actions are skipped when re-run)
+          ansible.builtin.command: bash /var/lib/capi/bootstrap.sh
+          changed_when: true
+
+    - name: cloud-init method
+      when: bootstrap_method == 'cloud-init' and not bootstrap_done.stat.exists
+      block:
+        - name: NoCloud seed directory
+          ansible.builtin.file:
+            path: /var/lib/cloud/seed/nocloud
+            state: directory
+            mode: "0700"
+
+        - name: user-data is the bootstrap data
+          ansible.builtin.copy:
+            src: "{{ bootstrap_data_local }}"
+            dest: /var/lib/cloud/seed/nocloud/user-data
+            mode: "0600"
+
+        - name: meta-data carries the machine identity as instance-id
+          ansible.builtin.copy:
+            dest: /var/lib/cloud/seed/nocloud/meta-data
+            content: "instance-id: {{ capi_machine_uid }}\nlocal-hostname: {{ capi_machine_name | default(capi_machine_uid) }}\n"
+            mode: "0600"
+
+        - name: Force the NoCloud datasource
+          ansible.builtin.copy:
+            dest: /etc/cloud/cloud.cfg.d/99-capi-datasource.cfg
+            content: "datasource_list: [ NoCloud ]\n"
+            mode: "0644"
+
+        - name: Run cloud-init stages
+          ansible.builtin.shell: |
+            set -e
+            cloud-init clean --logs
+            cloud-init init --local
+            cloud-init init
+            cloud-init modules --mode=config
+            cloud-init modules --mode=final
+            cloud-init status --long
+          changed_when: true
+
+    - name: Remember that the bootstrap data was applied
+      ansible.builtin.copy:
+        dest: "/var/lib/capi/bootstrap-{{ capi_machine_uid }}.done"
+        content: "{{ ansible_date_time.iso8601 }}\n"
+        mode: "0644"
+      when: not bootstrap_done.stat.exists

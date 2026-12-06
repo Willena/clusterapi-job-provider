@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# ansible-configure: prepare a host (pool or freshly ordered VM) and deliver the bootstrap data.
+# See examples/jobtemplates/ansible-configure.yaml for the params.
+set -euo pipefail
+CAPI_STEP_NAME=ansible-configure
+# shellcheck source=/dev/null
+. "${CAPI_LIB_DIR:-/usr/local/lib/capi}"/capi-lib.sh
+capi_require jq ssh ansible-playbook python3
+: "${CAPI_MACHINE_NAME:?}" "${CAPI_MACHINE_UID:?}" "${CAPI_PROVIDER_ID:?}"
+# shellcheck source=/dev/null
+. /usr/local/bin/capi-ssh-setup
+
+method="$(capi_param bootstrap_method runner)"
+kubernetes_version="$(capi_param kubernetes_version)"
+kubernetes_version="${kubernetes_version#v}" # the packages are versioned 1.31.4, the cluster templates say v1.31.4
+playbook="$(capi_param playbook site.yml)"
+
+capi_log "target $SSH_USER@$TARGET:$SSH_PORT, bootstrap_method=$method"
+capi_wait_ssh
+
+if [ "$method" = runner ]; then
+  [ -r /run/capi/bootstrap/value ] || capi_die "/run/capi/bootstrap/value is missing (bootstrap data not ready?)"
+  python3 /usr/local/lib/capi/cloud-config-to-sh.py /run/capi/bootstrap/value >/tmp/capi-bootstrap.sh
+fi
+
+# Extra variables: the capi_* identity, then the recipe params, then the free-form extra_vars_json.
+vars_file="$WORK/extra-vars.json"
+jq -n \
+  --arg name "$CAPI_MACHINE_NAME" --arg uid "$CAPI_MACHINE_UID" --arg cluster "${CAPI_CLUSTER_NAME:-}" \
+  --arg role "${CAPI_ROLE:-}" --arg pid "$CAPI_PROVIDER_ID" --arg fd "${CAPI_FAILURE_DOMAIN:-}" \
+  --arg kver "$kubernetes_version" --arg method "$method" \
+  --arg kargs "$(capi_param kubelet_extra_args)" --argjson extra "$(capi_param extra_vars_json '{}')" \
+  --arg nlabels "${CAPI_NODE_LABELS:-}" --arg ntaints "${CAPI_NODE_TAINTS:-}" '
+  {capi_machine_name: $name, capi_machine_uid: $uid, capi_cluster_name: $cluster, capi_role: $role,
+   capi_provider_id: $pid, capi_failure_domain: $fd, bootstrap_method: $method}
+  + (if $kver != "" then {kubernetes_version: $kver} else {} end)
+  + (if $kargs != "" then {kubelet_extra_args: $kargs} else {} end)
+  + (if $nlabels != "" then {node_labels: $nlabels} else {} end)
+  + (if $ntaints != "" then {node_taints: $ntaints} else {} end)
+  + $extra' >"$vars_file"
+
+capi_ansible "$playbook" "$vars_file"
+
+# Addresses: keep the host's own addresses in pool mode, the target address otherwise.
+args=(--address-type Hostname "$CAPI_MACHINE_NAME" --output "hostname=$CAPI_MACHINE_NAME" --output "bootstrap=$method")
+if [ -n "${CAPI_HOST_ADDRESSES:-}" ]; then
+  args+=(--addresses-json "$CAPI_HOST_ADDRESSES")
+else
+  args+=(--address "$TARGET")
+fi
+capi_emit "$(capi_build_output "${args[@]}")"

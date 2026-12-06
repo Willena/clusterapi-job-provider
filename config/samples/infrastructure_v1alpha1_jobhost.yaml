@@ -1,0 +1,19 @@
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobHost
+metadata:
+  name: host-21
+  labels:
+    capj.cluster.x-k8s.io/pool: control-plane
+spec:
+  addresses:
+  - type: InternalIP
+    address: 10.0.0.21
+  failureDomain: dc-a
+  capacity:
+    cpu: "8"
+    memory: 32Gi
+    disk: 200Gi
+  vars:
+    ssh_user: ubuntu
+  credentialsRef:
+    name: host-21-ssh

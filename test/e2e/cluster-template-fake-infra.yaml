@@ -1,0 +1,168 @@
+# ------------------------------------------------------------------------------
+# E2E cluster template: machines are kind node containers created by the fake-infra recipe (CI only).
+#
+# Control-plane endpoint WITHOUT kube-vip or a load balancer (CAPD-style, on the Docker `kind` network):
+#   CONTROL_PLANE_ENDPOINT_IP is a static IP RESERVED FOR THIS CLUSTER inside the `kind` network subnet,
+#   chosen outside the range Docker hands out to containers (run.sh uses <subnet>.255.100). The fake-infra
+#   recipe adds it as a secondary address to eth0 of the control-plane node (param control_plane_vip), so the API
+#   server answers on it. This only works with ONE control-plane replica (a second node would announce the same
+#   IP), which is all the e2e needs. Real clusters use kube-vip, see templates/cluster-template-dynamic.yaml.
+#
+# Required variables (clusterctl generate yaml --from <this file>)
+#   CLUSTER_NAME, NAMESPACE, KUBERNETES_VERSION (v1.31.4: also the kindest/node tag), CONTROL_PLANE_ENDPOINT_IP
+# Optional (default in brackets)
+#   CONTROL_PLANE_MACHINE_COUNT [1, keep 1], WORKER_MACHINE_COUNT [1], POD_CIDR [192.168.0.0/16],
+#   SERVICE_CIDR [10.96.0.0/12], DOCKER_NETWORK [kind]
+# Prerequisite: JobTemplates fake-infra-order and fake-infra-delete in ${NAMESPACE}
+#   (kubectl apply -n ${NAMESPACE} -f examples/jobtemplates/fake-infra-order.yaml -f examples/jobtemplates/fake-infra-delete.yaml)
+# A CNI must be applied to the workload cluster (the e2e test does it).
+# ------------------------------------------------------------------------------
+---
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: Cluster
+metadata:
+  name: ${CLUSTER_NAME}
+  namespace: ${NAMESPACE}
+spec:
+  clusterNetwork:
+    pods:
+      cidrBlocks:
+      - ${POD_CIDR:=192.168.0.0/16}
+    services:
+      cidrBlocks:
+      - ${SERVICE_CIDR:=10.96.0.0/12}
+  controlPlaneRef:
+    apiGroup: controlplane.cluster.x-k8s.io
+    kind: KubeadmControlPlane
+    name: ${CLUSTER_NAME}-control-plane
+  infrastructureRef:
+    apiGroup: infrastructure.cluster.x-k8s.io
+    kind: JobCluster
+    name: ${CLUSTER_NAME}
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobCluster
+metadata:
+  name: ${CLUSTER_NAME}
+  namespace: ${NAMESPACE}
+spec:
+  controlPlaneEndpoint:
+    host: ${CONTROL_PLANE_ENDPOINT_IP}
+    port: 6443
+---
+apiVersion: controlplane.cluster.x-k8s.io/v1beta2
+kind: KubeadmControlPlane
+metadata:
+  name: ${CLUSTER_NAME}-control-plane
+  namespace: ${NAMESPACE}
+spec:
+  replicas: ${CONTROL_PLANE_MACHINE_COUNT:=1}
+  version: ${KUBERNETES_VERSION}
+  machineTemplate:
+    spec:
+      infrastructureRef:
+        apiGroup: infrastructure.cluster.x-k8s.io
+        kind: JobMachineTemplate
+        name: ${CLUSTER_NAME}-control-plane
+  kubeadmConfigSpec:
+    clusterConfiguration:
+      apiServer:
+        certSANs:
+        - ${CONTROL_PLANE_ENDPOINT_IP}
+        - localhost
+        - 127.0.0.1
+    initConfiguration:
+      nodeRegistration:
+        criSocket: unix:///var/run/containerd/containerd.sock
+    joinConfiguration:
+      nodeRegistration:
+        criSocket: unix:///var/run/containerd/containerd.sock
+---
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: MachineDeployment
+metadata:
+  name: ${CLUSTER_NAME}-md-0
+  namespace: ${NAMESPACE}
+spec:
+  clusterName: ${CLUSTER_NAME}
+  replicas: ${WORKER_MACHINE_COUNT:=1}
+  selector:
+    matchLabels:
+      cluster.x-k8s.io/cluster-name: ${CLUSTER_NAME}
+      cluster.x-k8s.io/deployment-name: ${CLUSTER_NAME}-md-0
+  template:
+    metadata:
+      labels:
+        cluster.x-k8s.io/cluster-name: ${CLUSTER_NAME}
+        cluster.x-k8s.io/deployment-name: ${CLUSTER_NAME}-md-0
+    spec:
+      clusterName: ${CLUSTER_NAME}
+      version: ${KUBERNETES_VERSION}
+      bootstrap:
+        configRef:
+          apiGroup: bootstrap.cluster.x-k8s.io
+          kind: KubeadmConfigTemplate
+          name: ${CLUSTER_NAME}-md-0
+      infrastructureRef:
+        apiGroup: infrastructure.cluster.x-k8s.io
+        kind: JobMachineTemplate
+        name: ${CLUSTER_NAME}-md-0
+---
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta2
+kind: KubeadmConfigTemplate
+metadata:
+  name: ${CLUSTER_NAME}-md-0
+  namespace: ${NAMESPACE}
+spec:
+  template:
+    spec:
+      joinConfiguration:
+        nodeRegistration:
+          criSocket: unix:///var/run/containerd/containerd.sock
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobMachineTemplate
+metadata:
+  name: ${CLUSTER_NAME}-control-plane
+  namespace: ${NAMESPACE}
+spec:
+  template:
+    spec:
+      params:
+        k8s_version: ${KUBERNETES_VERSION}
+        network: ${DOCKER_NETWORK:=kind}
+        control_plane_vip: ${CONTROL_PLANE_ENDPOINT_IP}
+      flavor: kind # required for a dynamic machine; ignored by fake-infra
+      create:
+      - name: order-vm
+        timeout: 30m
+        templateRef:
+          name: fake-infra-order
+      delete:
+      - name: delete-vm
+        timeout: 10m
+        templateRef:
+          name: fake-infra-delete
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobMachineTemplate
+metadata:
+  name: ${CLUSTER_NAME}-md-0
+  namespace: ${NAMESPACE}
+spec:
+  template:
+    spec:
+      params:
+        k8s_version: ${KUBERNETES_VERSION}
+        network: ${DOCKER_NETWORK:=kind}
+      flavor: kind
+      create:
+      - name: order-vm
+        timeout: 30m
+        templateRef:
+          name: fake-infra-order
+      delete:
+      - name: delete-vm
+        timeout: 10m
+        templateRef:
+          name: fake-infra-delete

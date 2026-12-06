@@ -1,0 +1,6 @@
+# Annotates the webhook configurations so cert-manager injects the CA bundle.
+# CERTIFICATE_NAMESPACE and CERTIFICATE_NAME are replaced in kustomization.yaml.
+- op: add
+  path: /metadata/annotations
+  value:
+    cert-manager.io/inject-ca-from: CERTIFICATE_NAMESPACE/CERTIFICATE_NAME

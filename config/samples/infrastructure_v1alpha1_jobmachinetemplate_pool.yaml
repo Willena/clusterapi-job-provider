@@ -1,0 +1,27 @@
+# Pool mode: machines claim an Available JobHost matching hostSelector (quick path).
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobMachineTemplate
+metadata:
+  name: sample-pool
+spec:
+  template:
+    spec:
+      params:
+        kubernetesVersion: v1.31.0
+      hostSelector:
+        matchLabels:
+          capj.cluster.x-k8s.io/pool: control-plane
+      # In pool mode resources is the minimum capacity required of the host.
+      resources:
+        cpu: "4"
+        memory: 16Gi
+      create:
+      - name: configure
+        timeout: 30m
+        templateRef:
+          name: sample-step
+      delete:
+      - name: reset
+        timeout: 15m
+        templateRef:
+          name: sample-step

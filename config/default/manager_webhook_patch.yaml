@@ -1,0 +1,21 @@
+# Exposes the webhook server port and mounts the cert-manager serving certificate at the
+# controller-runtime default cert dir.
+- op: add
+  path: /spec/template/spec/containers/0/ports/-
+  value:
+    name: webhook-server
+    containerPort: 9443
+    protocol: TCP
+- op: add
+  path: /spec/template/spec/containers/0/volumeMounts
+  value:
+  - name: cert
+    mountPath: /tmp/k8s-webhook-server/serving-certs
+    readOnly: true
+- op: add
+  path: /spec/template/spec/volumes
+  value:
+  - name: cert
+    secret:
+      defaultMode: 420
+      secretName: webhook-server-cert

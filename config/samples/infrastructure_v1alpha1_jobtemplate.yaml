@@ -1,0 +1,24 @@
+# A self-contained "fake" recipe: it only reports an address and an output through the
+# termination message (see the controller-to-Job contract). Real recipes live in examples/.
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobTemplate
+metadata:
+  name: sample-step
+spec:
+  defaultParams:
+    greeting: hello
+  template:
+    spec:
+      backoffLimit: 0
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+          - name: step
+            image: busybox:1.36
+            command:
+            - /bin/sh
+            - -c
+            - |
+              echo "step for machine $CAPI_MACHINE_NAME in cluster $CAPI_CLUSTER_NAME ($CAPI_PARAM_GREETING)"
+              printf '{"outputs":{"greeted":"%s"}}' "$CAPI_PARAM_GREETING" > /dev/termination-log

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# ipmitool shim for the host-power selftest: the power state lives in $FAKE_BMC_STATE (on | off).
+# Only `chassis power status|on|soft|off` is understood. Requires the password in IPMI_PASSWORD (-E).
+echo "ipmitool $*" >>"$FAKE_BMC_STATE.log"
+[ "${IPMI_PASSWORD:-}" = 's3"cret' ] || { echo "Error: Unable to establish IPMI v2 / RMCP+ session" >&2; exit 1; }
+case "$*" in
+  *"chassis power status") echo "Chassis Power is $(cat "$FAKE_BMC_STATE")" ;;
+  *"chassis power on") echo on >"$FAKE_BMC_STATE"; echo "Chassis Power Control: Up/On" ;;
+  *"chassis power soft") [ "${FAKE_BMC_IGNORE_GRACEFUL:-}" = 1 ] || echo off >"$FAKE_BMC_STATE"; echo "Chassis Power Control: Soft" ;;
+  *"chassis power off") echo off >"$FAKE_BMC_STATE"; echo "Chassis Power Control: Down/Off" ;;
+  *) echo "unsupported: $*" >&2; exit 1 ;;
+esac

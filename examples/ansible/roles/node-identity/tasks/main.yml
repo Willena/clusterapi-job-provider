@@ -1,0 +1,23 @@
+---
+- name: Node and Machine names line up (hostname = machine name)
+  ansible.builtin.hostname:
+    name: "{{ capi_machine_name }}"
+  when: capi_machine_name | length > 0
+
+- name: Hostname resolves locally
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: '^127\.0\.1\.1\s'
+    line: "127.0.1.1 {{ capi_machine_name }}"
+  when: capi_machine_name | length > 0
+
+- name: kubelet gets --provider-id, the node labels and the taints (kubeadm never overwrites this file)
+  ansible.builtin.copy:
+    dest: "{{ '/etc/default/kubelet' if ansible_os_family == 'Debian' else '/etc/sysconfig/kubelet' }}"
+    content: |
+      KUBELET_EXTRA_ARGS={{ (['--provider-id=' ~ capi_provider_id]
+        + (['--node-labels=' ~ node_labels] if node_labels | length > 0 else [])
+        + (['--register-with-taints=' ~ node_taints] if node_taints | length > 0 else [])
+        + ([kubelet_extra_args] if kubelet_extra_args | length > 0 else [])) | join(' ') }}
+    mode: "0644"
+  when: capi_provider_id | length > 0

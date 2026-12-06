@@ -1,0 +1,26 @@
+# Self-signed issuer and serving certificate of the webhook server. Requires cert-manager.
+# The secret is mounted by the manager at /tmp/k8s-webhook-server/serving-certs
+# (see config/default/manager_webhook_patch.yaml).
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: selfsigned-issuer
+  namespace: system
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: serving-cert
+  namespace: system
+spec:
+  # SERVICE_NAME and SERVICE_NAMESPACE are replaced in config/default/kustomization.yaml.
+  dnsNames:
+  - SERVICE_NAME.SERVICE_NAMESPACE.svc
+  - SERVICE_NAME.SERVICE_NAMESPACE.svc.cluster.local
+  issuerRef:
+    kind: Issuer
+    name: selfsigned-issuer
+  # Not renamed by namePrefix: must match the secretName in manager_webhook_patch.yaml.
+  secretName: webhook-server-cert

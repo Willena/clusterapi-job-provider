@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# fake-infra-delete: remove the node container of a machine. Idempotent; absent container is success.
+set -euo pipefail
+CAPI_STEP_NAME=fake-infra-delete
+# shellcheck source=/dev/null
+. "${CAPI_LIB_DIR:-/usr/local/lib/capi}"/capi-lib.sh
+capi_require docker jq
+: "${CAPI_MACHINE_UID:?}"
+
+ids="$(docker ps -aq --filter "label=capi-machine-uid=$CAPI_MACHINE_UID")"
+if [ -z "$ids" ]; then
+  capi_log "no container for machine $CAPI_MACHINE_UID"
+else
+  for id in $ids; do
+    capi_log "removing container $id"
+    # -v removes the anonymous /var volume as well.
+    docker rm -f -v "$id" >/dev/null || [ -z "$(docker ps -aq --filter "id=$id")" ] || capi_die "cannot remove $id"
+  done
+fi
+capi_emit "$(capi_build_output --output deleted=true)"

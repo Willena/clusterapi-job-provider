@@ -1,0 +1,16 @@
+# Only the Go sources, go.mod and go.sum are needed to build the manager image.
+.git
+.idea
+.vscode
+bin/
+out/
+plan/
+docs/
+examples/
+templates/
+config/
+test/
+*.md
+Makefile
+Dockerfile
+.dockerignore

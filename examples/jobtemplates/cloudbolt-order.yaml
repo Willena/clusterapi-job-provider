@@ -1,0 +1,90 @@
+# JobTemplate: cloudbolt-order  (REST API variant of the dynamic path)
+#
+# Creates a VM through the CloudBolt REST API, waits for the order to finish within the step timeout and
+# reports the address. Idempotent, keyed by the machine UID (CAPI_MACHINE_UID):
+#   1. a server carrying the UID already exists -> reuse it
+#   2. an order carrying the UID is in flight   -> wait for it
+#   3. otherwise submit ONE order
+# (If a state PVC is mounted the order id is also kept in /run/capi/state/cloudbolt-order-id as a shortcut.
+#  CloudBolt remains the source of truth: the state PVC is not moved by `clusterctl move`.)
+#
+# Output (termination message):
+#   {"addresses":[{"type":"InternalIP","address":"10.1.2.3"}],
+#    "outputs":{"vmId":"SVR-123","orderId":"ORD-45","address":"10.1.2.3","hostname":"..."},
+#    "resources":{"cpu":"4","memory":"16Gi","disk":"80Gi"}}          (resources only if CloudBolt reports them)
+# The next step sees them as CAPI_OUTPUT_ORDER_VM_VMID, CAPI_OUTPUT_ORDER_VM_ADDRESS, ... when this step is
+# named order-vm (CAPI_OUTPUT_<STEP>_<KEY>, upper-cased, non-alphanumerics -> '_').
+#
+# Credentials: Secret "cloudbolt-credentials" in the namespace, keys url, and either token or username+password:
+#   kubectl create secret generic cloudbolt-credentials --from-literal=url=https://cloudbolt.example.com \
+#     --from-literal=username=capi --from-literal=password=...
+# (To use another name, publish a new JobTemplate version.) Set CB_INSECURE=true via env only for labs.
+#
+# Sizing (docs/authoring-guide.md "Resource sizing"): flavor and explicit resources are both supported.
+#   precedence, lowest to highest: flavor_map_json[flavor] < CAPI_RESOURCES_* < extra_parameters.
+#   CAPI_FLAVOR            -> parameter named by param_flavor, and/or the parameters of flavor_map_json[flavor]
+#   CAPI_RESOURCES_CPU     -> parameter param_cpu       (default cpu-cnt)
+#   CAPI_RESOURCES_MEMORY_MIB -> parameter param_memory (default mem-size, in memory_unit GB (default) or MB)
+#   CAPI_RESOURCES_DISK_GIB   -> parameter param_disk   (default disk-size)
+#   CAPI_RESOURCES_EXTRA_DISKS-> parameter param_extra_disks (JSON string) if set; otherwise use extra_parameters
+# Param names: write them in snake_case here; a camelCase param (cloudboltGroup) is found too, because the controller
+# only upper-cases keys (CAPI_PARAM_CLOUDBOLTGROUP) and the recipes also try the variant without underscores.
+# NOTE: names above are CloudBolt blueprint/build-item parameter names that depend on YOUR CloudBolt.
+#
+# Params (CAPI_PARAM_<NAME>):
+#   group, blueprint, environment   REQUIRED. CloudBolt ids (GRP-1, BP-2, ENV-3) or /api/v2/... paths.
+#                         `cloudboltGroup` / `cloudbolt_group` is accepted as an alias of group.
+#   build_item            name of the blueprint build item that receives the parameters (default build)
+#   hostname              VM hostname (default $CAPI_MACHINE_NAME). Must be unique in CloudBolt.
+#   param_hostname        default hostname
+#   param_uid             order parameter that stores the machine UID (default capi_machine_uid): create this
+#                         custom field in CloudBolt. It is what makes the lookup idempotent.
+#   uid_match             strict (default: UID must be found in the server JSON) | hostname (accept exact hostname)
+#   server_filter         query prefix to list servers by hostname (default filter=hostname:)
+#   ip_field              server field holding the address (default ip)
+#   userdata_param        if set, the bootstrap data (base64) is passed in this order parameter
+#   extra_parameters      JSON object merged into the order parameters
+#   poll_timeout_seconds  wait for the order (default 2400); keep it below the step timeout (e.g. 45m)
+#   address_timeout_seconds (default 600)
+#
+# Typical use (plan section 4):
+#   create:
+#     - { name: order-vm,  timeout: 45m, templateRef: { name: cloudbolt-order } }
+#     - { name: configure, timeout: 30m, templateRef: { name: ansible-configure } }
+#
+# JobTemplates are IMMUTABLE: change = new name (cloudbolt-order-v2).
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobTemplate
+metadata:
+  name: cloudbolt-order
+spec:
+  defaultParams:
+    build_item: build
+    param_uid: capi_machine_uid
+    uid_match: strict
+    memory_unit: GB
+    poll_timeout_seconds: "2400"
+    address_timeout_seconds: "600"
+  template:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: order
+              image: ghcr.io/willena/clusterapi-job-provider/examples/cloudbolt:dev
+              imagePullPolicy: IfNotPresent
+              command: ["/usr/local/bin/cloudbolt-order"]
+              env:
+                - name: CB_URL
+                  valueFrom: {secretKeyRef: {name: cloudbolt-credentials, key: url}}
+                - name: CB_USERNAME
+                  valueFrom: {secretKeyRef: {name: cloudbolt-credentials, key: username, optional: true}}
+                - name: CB_PASSWORD
+                  valueFrom: {secretKeyRef: {name: cloudbolt-credentials, key: password, optional: true}}
+                - name: CB_TOKEN
+                  valueFrom: {secretKeyRef: {name: cloudbolt-credentials, key: token, optional: true}}
+              resources:
+                requests: {cpu: 50m, memory: 64Mi}
+                limits: {memory: 256Mi}

@@ -1,0 +1,9 @@
+## Samples of every kind. The JobMachineTemplates reference the JobTemplate "sample-step".
+resources:
+- infrastructure_v1alpha1_jobtemplate.yaml
+- infrastructure_v1alpha1_jobhost.yaml
+- infrastructure_v1alpha1_jobmachinetemplate_pool.yaml
+- infrastructure_v1alpha1_jobmachinetemplate_dynamic.yaml
+- infrastructure_v1alpha1_jobclustertemplate.yaml
+- infrastructure_v1alpha1_jobcluster.yaml
+- infrastructure_v1alpha1_jobmachine.yaml

@@ -1,0 +1,22 @@
+# JobMachines are normally created by CAPI core from a JobMachineTemplate, and owned by a Machine.
+# This one is a reference of the spec shape; it stays idle without an owner Machine.
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobMachine
+metadata:
+  name: sample
+spec:
+  params:
+    kubernetesVersion: v1.31.0
+  hostSelector:
+    matchLabels:
+      capj.cluster.x-k8s.io/pool: worker
+  create:
+  - name: configure
+    timeout: 30m
+    templateRef:
+      name: sample-step
+  delete:
+  - name: reset
+    timeout: 15m
+    templateRef:
+      name: sample-step

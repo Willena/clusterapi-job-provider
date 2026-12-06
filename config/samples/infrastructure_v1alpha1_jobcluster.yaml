@@ -1,0 +1,11 @@
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobCluster
+metadata:
+  name: sample
+spec:
+  controlPlaneEndpoint:
+    host: 10.0.0.100
+    port: 6443
+  failureDomains:
+  - name: dc-a
+    controlPlane: true

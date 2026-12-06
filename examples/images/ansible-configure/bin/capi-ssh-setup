@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Sourced by ansible-configure and ansible-reset: resolves the target host and the SSH credentials.
+#
+# Target address, first non-empty of:
+#   param target_address | CAPI_HOST_ADDRESS (pool) | output "address" of the step named by param order_step (dynamic)
+# SSH user, first non-empty of:
+#   param ssh_user | host var ssh_user (JobHost.spec.vars) | "username" file of the credentials Secret | ubuntu
+# Credentials Secret, first existing of:
+#   /run/capi/host-credentials (pool: JobHost.spec.credentialsRef) | /run/capi/vm-credentials (dynamic: mounted by the JobTemplate)
+#   keys: ssh-privatekey (or id_rsa), password (optional, sshpass), username (optional), known_hosts (optional)
+
+order_step="$(capi_param order_step order-vm)"
+TARGET="$(capi_first "$(capi_param target_address)" "${CAPI_HOST_ADDRESS:-}" "$(capi_output "$order_step" address)")"
+[ -n "$TARGET" ] || capi_die "no target address: set CAPI_HOST_ADDRESS (pool), or run after a step named '$order_step' that outputs 'address', or set the target_address param"
+
+CRED_DIR=""
+for d in /run/capi/host-credentials /run/capi/vm-credentials; do
+  if [ -d "$d" ] && [ -n "$(ls -A "$d" 2>/dev/null)" ]; then CRED_DIR="$d"; break; fi
+done
+[ -n "$CRED_DIR" ] || capi_die "no credentials: expected /run/capi/host-credentials (pool) or /run/capi/vm-credentials (dynamic)"
+
+cred_user=""
+[ ! -r "$CRED_DIR/username" ] || cred_user="$(tr -d '\n' <"$CRED_DIR/username")"
+SSH_USER="$(capi_first "$(capi_param ssh_user)" "$(capi_host_var ssh_user)" "$cred_user" ubuntu)"
+SSH_PORT="$(capi_param ssh_port 22)"
+
+# ssh refuses a private key readable by others, and a Secret volume is 0644 by default: work on a copy.
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+chmod 700 "$WORK"
+SSH_KEY=""
+for k in ssh-privatekey id_rsa id_ed25519; do
+  if [ -r "$CRED_DIR/$k" ]; then
+    install -m 600 "$CRED_DIR/$k" "$WORK/key"
+    SSH_KEY="$WORK/key"
+    break
+  fi
+done
+SSH_PASSWORD=""
+[ ! -r "$CRED_DIR/password" ] || SSH_PASSWORD="$(cat "$CRED_DIR/password")"
+[ -n "$SSH_KEY$SSH_PASSWORD" ] || capi_die "the credentials Secret has neither ssh-privatekey nor password"
+
+SSH_OPTS=(-o BatchMode=no -o ConnectTimeout=10 -o ServerAliveInterval=30 -p "$SSH_PORT")
+if [ -r "$CRED_DIR/known_hosts" ]; then
+  install -m 600 "$CRED_DIR/known_hosts" "$WORK/known_hosts"
+  SSH_OPTS+=(-o "UserKnownHostsFile=$WORK/known_hosts" -o StrictHostKeyChecking=yes)
+else
+  SSH_OPTS+=(-o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no)
+fi
+[ -z "$SSH_KEY" ] || SSH_OPTS+=(-i "$SSH_KEY")
+
+# capi_ssh CMD...: run a command on the target.
+capi_ssh() {
+  if [ -n "$SSH_PASSWORD" ] && [ -z "$SSH_KEY" ]; then
+    SSHPASS="$SSH_PASSWORD" sshpass -e ssh "${SSH_OPTS[@]}" "$SSH_USER@$TARGET" "$@"
+  else
+    ssh "${SSH_OPTS[@]}" "$SSH_USER@$TARGET" "$@"
+  fi
+}
+
+capi_wait_ssh() {
+  local deadline
+  deadline=$(( $(date +%s) + $(capi_param ssh_wait_seconds 300) ))
+  until capi_ssh true 2>/dev/null; do
+    [ "$(date +%s)" -lt "$deadline" ] || capi_die "ssh to $SSH_USER@$TARGET:$SSH_PORT not available after the wait"
+    capi_log "waiting for ssh on $TARGET"
+    sleep 5
+  done
+}
+
+# capi_ansible PLAYBOOK EXTRA_VARS_FILE
+capi_ansible() {
+  local playbook="$1" vars="$2" args=()
+  args=(-i "$TARGET," -u "$SSH_USER" -e "ansible_port=$SSH_PORT" -e "@$vars")
+  [ -z "$SSH_KEY" ] || args+=(--private-key "$SSH_KEY")
+  args+=(--ssh-common-args "${SSH_OPTS[*]}")
+  if [ "$SSH_USER" != root ]; then args+=(--become); fi
+  if [ -n "$SSH_PASSWORD" ] && [ -z "$SSH_KEY" ]; then
+    args+=(-e "ansible_password=$SSH_PASSWORD")
+  fi
+  if [ -n "$SSH_PASSWORD" ] && [ "$SSH_USER" != root ]; then
+    args+=(-e "ansible_become_password=$SSH_PASSWORD")
+  fi
+  (cd /opt/capi/ansible && ANSIBLE_CONFIG=/opt/capi/ansible/ansible.cfg ansible-playbook "${args[@]}" "$playbook")
+}

@@ -1,0 +1,32 @@
+# JobTemplate: fake-infra-delete  (CI ONLY)
+#
+# Removes the kind node container of a machine (looked up by the label capi-machine-uid). Idempotent: an absent
+# container is success. Same Docker-socket warning as fake-infra-order: throw-away CI clusters only.
+#
+# JobTemplates are IMMUTABLE: change = new name (fake-infra-delete-v2).
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobTemplate
+metadata:
+  name: fake-infra-delete
+spec:
+  template:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: delete
+              image: ghcr.io/willena/clusterapi-job-provider/examples/fake-infra:dev
+              imagePullPolicy: IfNotPresent
+              command: ["/usr/local/bin/fake-infra-delete"]
+              securityContext:
+                runAsUser: 0
+              volumeMounts:
+                - name: docker-sock
+                  mountPath: /var/run/docker.sock
+          volumes:
+            - name: docker-sock
+              hostPath:
+                path: /var/run/docker.sock
+                type: Socket

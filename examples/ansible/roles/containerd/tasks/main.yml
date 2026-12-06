@@ -1,0 +1,37 @@
+---
+- name: containerd
+  when: containerd_manage | bool
+  block:
+    - name: Docker CE repository (RHEL family provides containerd.io there)
+      ansible.builtin.yum_repository:
+        name: docker-ce-stable
+        description: Docker CE Stable
+        baseurl: "https://download.docker.com/linux/centos/$releasever/$basearch/stable"
+        gpgkey: https://download.docker.com/linux/centos/gpg
+        gpgcheck: true
+      when: ansible_os_family == 'RedHat'
+
+    - name: Install containerd
+      ansible.builtin.package:
+        name: "{{ containerd_package }}"
+        state: present
+
+    - name: Default containerd configuration exists
+      ansible.builtin.shell: |
+        mkdir -p /etc/containerd
+        containerd config default > /etc/containerd/config.toml
+      args:
+        creates: /etc/containerd/config.toml
+
+    - name: Use the systemd cgroup driver
+      ansible.builtin.replace:
+        path: /etc/containerd/config.toml
+        regexp: 'SystemdCgroup = false'
+        replace: 'SystemdCgroup = true'
+      notify: restart containerd
+
+    - name: containerd enabled and running
+      ansible.builtin.systemd:
+        name: containerd
+        state: started
+        enabled: true

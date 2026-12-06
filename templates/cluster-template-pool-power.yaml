@@ -1,0 +1,348 @@
+# ------------------------------------------------------------------------------
+# Cluster template (pool mode with power cycle): `clusterctl generate cluster --flavor pool-power`
+#
+# Same as the default pool template (cluster-template.yaml), but released hosts are powered OFF and
+# booted again on the next claim, so every claim starts from a clean boot:
+#
+#   create: power-on -> configure          (power-on boots the host and waits for its SSH port)
+#   delete: reset    -> power-off          (reset cleans the host, power-off shuts it down)
+#
+# Prerequisites
+#   * The provider is installed (clusterctl init --infrastructure job), along with cert-manager,
+#     CABPK and KCP.
+#   * The JobTemplates referenced by the steps are installed in the target namespace:
+#       host-power-on, ansible-configure, ansible-reset, host-power-off
+#     (kubectl apply -n <namespace> -f examples/jobtemplates/), and the host-power image is published.
+#   * Every JobHost has the host var bmc_address and a credentials Secret that holds, besides the SSH
+#     key, the keys bmc-username and bmc-password (see examples/jobtemplates/host-power-on.yaml).
+#     The hosts must be powered on or off BEFORE the first claim, either is fine.
+#   * A CNI is applied to the workload cluster after it is created (not part of this template).
+#
+# Required variables
+#   CLUSTER_NAME                    name of the cluster
+#   NAMESPACE                       namespace of the cluster (set by clusterctl)
+#   KUBERNETES_VERSION              e.g. v1.31.0 (the configure step must install this version)
+#   CONTROL_PLANE_MACHINE_COUNT     number of control-plane machines (1 or 3)
+#   WORKER_MACHINE_COUNT            number of workers
+#   CONTROL_PLANE_ENDPOINT_HOST     kube-vip VIP. It must be free and in the nodes' L2 network.
+#
+# The JobHost objects at the end of this template are EXAMPLES: edit their names, addresses,
+# capacity and credentialsRef to match your hosts (one JobHost per host), or remove them if the
+# hosts already exist. The credentials Secrets (host-21-ssh, host-31-ssh) must exist in the
+# namespace. The pool label value must match the hostSelector of the JobMachineTemplates.
+#
+# Optional variables (default in brackets)
+#   CONTROL_PLANE_ENDPOINT_PORT     API server port [6443]
+#   CONTROL_PLANE_VIP_INTERFACE     NIC kube-vip announces the VIP on (ARP mode) [eth0]
+#   KUBE_VIP_VERSION                kube-vip image tag [v0.8.9]
+#   POD_CIDR                        [192.168.0.0/16]
+#   SERVICE_CIDR                    [10.96.0.0/12]
+#   CONTROL_PLANE_HOST_POOL         pool label value for control-plane hosts [control-plane]
+#   WORKER_HOST_POOL                pool label value for worker hosts [worker]
+#   POWER_BACKEND                   BMC protocol of host-power: redfish | ipmi [redfish]
+#
+# The kubelet provider ID is NOT set here: the configure step writes
+# --provider-id=$CAPI_PROVIDER_ID to /etc/default/kubelet (or /etc/sysconfig/kubelet) and
+# sets the hostname to $CAPI_MACHINE_NAME.
+# ------------------------------------------------------------------------------
+---
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: Cluster
+metadata:
+  name: ${CLUSTER_NAME}
+  namespace: ${NAMESPACE}
+spec:
+  clusterNetwork:
+    pods:
+      cidrBlocks:
+      - ${POD_CIDR:=192.168.0.0/16}
+    services:
+      cidrBlocks:
+      - ${SERVICE_CIDR:=10.96.0.0/12}
+  controlPlaneRef:
+    apiGroup: controlplane.cluster.x-k8s.io
+    kind: KubeadmControlPlane
+    name: ${CLUSTER_NAME}-control-plane
+  infrastructureRef:
+    apiGroup: infrastructure.cluster.x-k8s.io
+    kind: JobCluster
+    name: ${CLUSTER_NAME}
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobCluster
+metadata:
+  name: ${CLUSTER_NAME}
+  namespace: ${NAMESPACE}
+spec:
+  controlPlaneEndpoint:
+    host: ${CONTROL_PLANE_ENDPOINT_HOST}
+    port: ${CONTROL_PLANE_ENDPOINT_PORT:=6443}
+---
+apiVersion: controlplane.cluster.x-k8s.io/v1beta2
+kind: KubeadmControlPlane
+metadata:
+  name: ${CLUSTER_NAME}-control-plane
+  namespace: ${NAMESPACE}
+spec:
+  replicas: ${CONTROL_PLANE_MACHINE_COUNT}
+  version: ${KUBERNETES_VERSION}
+  machineTemplate:
+    spec:
+      infrastructureRef:
+        apiGroup: infrastructure.cluster.x-k8s.io
+        kind: JobMachineTemplate
+        name: ${CLUSTER_NAME}-control-plane
+  kubeadmConfigSpec:
+    clusterConfiguration:
+      apiServer:
+        certSANs:
+        - ${CONTROL_PLANE_ENDPOINT_HOST}
+    initConfiguration:
+      nodeRegistration:
+        criSocket: unix:///var/run/containerd/containerd.sock
+        # kube-vip's static pod is written to /etc/kubernetes/manifests before kubeadm runs.
+        ignorePreflightErrors:
+        - DirAvailable--etc-kubernetes-manifests
+    joinConfiguration:
+      nodeRegistration:
+        criSocket: unix:///var/run/containerd/containerd.sock
+        ignorePreflightErrors:
+        - DirAvailable--etc-kubernetes-manifests
+    files:
+    # kube-vip static pod: ARP mode, control-plane load balancing only (no Service LB).
+    - path: /etc/kubernetes/manifests/kube-vip.yaml
+      owner: root:root
+      permissions: "0644"
+      content: |
+        apiVersion: v1
+        kind: Pod
+        metadata:
+          name: kube-vip
+          namespace: kube-system
+        spec:
+          containers:
+          - name: kube-vip
+            image: ghcr.io/kube-vip/kube-vip:${KUBE_VIP_VERSION:=v0.8.9}
+            imagePullPolicy: IfNotPresent
+            args:
+            - manager
+            env:
+            - name: vip_arp
+              value: "true"
+            - name: port
+              value: "${CONTROL_PLANE_ENDPOINT_PORT:=6443}"
+            - name: vip_nodename
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: vip_interface
+              value: ${CONTROL_PLANE_VIP_INTERFACE:=eth0}
+            - name: vip_cidr
+              value: "32"
+            - name: dns_mode
+              value: first
+            - name: cp_enable
+              value: "true"
+            - name: cp_namespace
+              value: kube-system
+            - name: vip_leaderelection
+              value: "true"
+            - name: vip_leasename
+              value: plndr-cp-lock
+            - name: vip_leaseduration
+              value: "5"
+            - name: vip_renewdeadline
+              value: "3"
+            - name: vip_retryperiod
+              value: "1"
+            - name: svc_enable
+              value: "false"
+            - name: vip_ddns
+              value: "false"
+            - name: address
+              value: ${CONTROL_PLANE_ENDPOINT_HOST}
+            securityContext:
+              capabilities:
+                add:
+                - NET_ADMIN
+                - NET_RAW
+            volumeMounts:
+            - mountPath: /etc/kubernetes/admin.conf
+              name: kubeconfig
+          hostAliases:
+          - hostnames:
+            - kubernetes
+            ip: 127.0.0.1
+          hostNetwork: true
+          volumes:
+          - hostPath:
+              path: /etc/kubernetes/admin.conf
+              type: FileOrCreate
+            name: kubeconfig
+    # Kubernetes >= 1.29: `kubeadm init` only creates super-admin.conf before RBAC is bootstrapped,
+    # so kube-vip must use it during init and go back to admin.conf afterwards.
+    # /run/kubeadm/kubeadm.yaml only exists on the node running `kubeadm init`.
+    preKubeadmCommands:
+    - >-
+      if [ -f /run/kubeadm/kubeadm.yaml ] && [ "$(kubeadm version -o short | cut -d. -f2)" -ge 29 ]; then sed -i 's#path: /etc/kubernetes/admin.conf#path: /etc/kubernetes/super-admin.conf#' /etc/kubernetes/manifests/kube-vip.yaml; fi
+    postKubeadmCommands:
+    - >-
+      if [ -f /run/kubeadm/kubeadm.yaml ] && [ "$(kubeadm version -o short | cut -d. -f2)" -ge 29 ]; then sed -i 's#path: /etc/kubernetes/super-admin.conf#path: /etc/kubernetes/admin.conf#' /etc/kubernetes/manifests/kube-vip.yaml; fi
+---
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: MachineDeployment
+metadata:
+  name: ${CLUSTER_NAME}-md-0
+  namespace: ${NAMESPACE}
+spec:
+  clusterName: ${CLUSTER_NAME}
+  replicas: ${WORKER_MACHINE_COUNT}
+  selector:
+    matchLabels:
+      cluster.x-k8s.io/cluster-name: ${CLUSTER_NAME}
+      cluster.x-k8s.io/deployment-name: ${CLUSTER_NAME}-md-0
+  template:
+    metadata:
+      labels:
+        cluster.x-k8s.io/cluster-name: ${CLUSTER_NAME}
+        cluster.x-k8s.io/deployment-name: ${CLUSTER_NAME}-md-0
+    spec:
+      clusterName: ${CLUSTER_NAME}
+      version: ${KUBERNETES_VERSION}
+      bootstrap:
+        configRef:
+          apiGroup: bootstrap.cluster.x-k8s.io
+          kind: KubeadmConfigTemplate
+          name: ${CLUSTER_NAME}-md-0
+      infrastructureRef:
+        apiGroup: infrastructure.cluster.x-k8s.io
+        kind: JobMachineTemplate
+        name: ${CLUSTER_NAME}-md-0
+---
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta2
+kind: KubeadmConfigTemplate
+metadata:
+  name: ${CLUSTER_NAME}-md-0
+  namespace: ${NAMESPACE}
+spec:
+  template:
+    spec:
+      joinConfiguration:
+        nodeRegistration:
+          criSocket: unix:///var/run/containerd/containerd.sock
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobMachineTemplate
+metadata:
+  name: ${CLUSTER_NAME}-control-plane
+  namespace: ${NAMESPACE}
+spec:
+  template:
+    spec:
+      params:
+        kubernetesVersion: ${KUBERNETES_VERSION}
+      hostSelector:
+        matchLabels:
+          capj.cluster.x-k8s.io/pool: ${CONTROL_PLANE_HOST_POOL:=control-plane}
+      create:
+      - name: power-on
+        timeout: 15m
+        templateRef:
+          name: host-power-on
+        params:
+          backend: ${POWER_BACKEND:=redfish}
+      - name: configure
+        timeout: 30m
+        templateRef:
+          name: ansible-configure
+      delete:
+      - name: reset
+        timeout: 15m
+        templateRef:
+          name: ansible-reset
+      - name: power-off
+        timeout: 10m
+        templateRef:
+          name: host-power-off
+        params:
+          backend: ${POWER_BACKEND:=redfish}
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobMachineTemplate
+metadata:
+  name: ${CLUSTER_NAME}-md-0
+  namespace: ${NAMESPACE}
+spec:
+  template:
+    spec:
+      params:
+        kubernetesVersion: ${KUBERNETES_VERSION}
+      hostSelector:
+        matchLabels:
+          capj.cluster.x-k8s.io/pool: ${WORKER_HOST_POOL:=worker}
+      create:
+      - name: power-on
+        timeout: 15m
+        templateRef:
+          name: host-power-on
+        params:
+          backend: ${POWER_BACKEND:=redfish}
+      - name: configure
+        timeout: 30m
+        templateRef:
+          name: ansible-configure
+      delete:
+      - name: reset
+        timeout: 15m
+        templateRef:
+          name: ansible-reset
+      - name: power-off
+        timeout: 10m
+        templateRef:
+          name: host-power-off
+        params:
+          backend: ${POWER_BACKEND:=redfish}
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobHost
+metadata:
+  name: host-21
+  namespace: ${NAMESPACE}
+  labels:
+    capj.cluster.x-k8s.io/pool: ${CONTROL_PLANE_HOST_POOL:=control-plane}
+spec:
+  addresses:
+  - type: InternalIP
+    address: 10.0.0.21
+  failureDomain: dc-a
+  capacity:
+    cpu: "8"
+    memory: 32Gi
+    disk: 200Gi
+  vars:
+    ssh_user: ubuntu
+    bmc_address: 10.0.1.21
+  credentialsRef:
+    name: host-21-ssh
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobHost
+metadata:
+  name: host-31
+  namespace: ${NAMESPACE}
+  labels:
+    capj.cluster.x-k8s.io/pool: ${WORKER_HOST_POOL:=worker}
+spec:
+  addresses:
+  - type: InternalIP
+    address: 10.0.0.31
+  failureDomain: dc-a
+  capacity:
+    cpu: "8"
+    memory: 32Gi
+    disk: 200Gi
+  vars:
+    ssh_user: ubuntu
+    bmc_address: 10.0.1.31
+  credentialsRef:
+    name: host-31-ssh

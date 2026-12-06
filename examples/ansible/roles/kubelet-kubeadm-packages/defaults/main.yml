@@ -1,0 +1,4 @@
+---
+# Full version, e.g. 1.31.4. Empty: the packages are baked in the image, they are only checked.
+kubernetes_version: ""
+kubernetes_pkgs_repo_base: "https://pkgs.k8s.io/core:/stable:"

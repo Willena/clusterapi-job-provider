@@ -1,0 +1,44 @@
+# JobTemplate: host-power-off
+#
+# Pool delete step, AFTER ansible-reset: shuts the host down (clean ACPI shutdown, then power cut after
+# graceful_timeout_seconds) through its BMC. Does nothing when the host is already off. On the next claim the
+# create step host-power-on boots it again, which also runs cloud-init from scratch (ansible-reset runs
+# `cloud-init clean`) and clears whatever state survives a `kubeadm reset` (kernel modules, sysctls, mounts...).
+# See host-power-on.yaml for the BMC address, credentials and the other params, and for a full example.
+#
+#   delete:
+#     - { name: reset,     timeout: 15m, templateRef: { name: ansible-reset } }
+#     - { name: power-off, timeout: 10m, templateRef: { name: host-power-off } }
+#
+# If this step fails the JobHost goes to Quarantined, like any failed delete step (docs/pool-mode.md).
+#
+# Params (same as host-power-on, plus):
+#   graceful_timeout_seconds   wait for the OS to shut down before cutting the power (default 300, 0 = cut at once)
+#   power_timeout_seconds      wait for the power state to be Off after a forced power off (default 120)
+#
+# Output: {"outputs":{"power":"off","backend":"redfish"}}
+#
+# JobTemplates are IMMUTABLE: change = new name (host-power-off-v2).
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobTemplate
+metadata:
+  name: host-power-off
+spec:
+  defaultParams:
+    backend: redfish
+    graceful_timeout_seconds: "300"
+    power_timeout_seconds: "120"
+  template:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: power
+              image: ghcr.io/willena/clusterapi-job-provider/examples/host-power:dev
+              imagePullPolicy: IfNotPresent
+              command: ["/usr/local/bin/host-power", "off"]
+              resources:
+                requests: {cpu: 50m, memory: 64Mi}
+                limits: {memory: 256Mi}

@@ -1,0 +1,20 @@
+# Grants read-only access to jobclusters.infrastructure.cluster.x-k8s.io to users bound to this role.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jobcluster-viewer-role
+rules:
+- apiGroups:
+  - infrastructure.cluster.x-k8s.io
+  resources:
+  - jobclusters
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - infrastructure.cluster.x-k8s.io
+  resources:
+  - jobclusters/status
+  verbs:
+  - get

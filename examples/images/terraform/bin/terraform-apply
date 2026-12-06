@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# terraform-apply: create the VM with Terraform (module at module_dir, default the skeleton in the image).
+set -euo pipefail
+CAPI_STEP_NAME=terraform-apply
+# shellcheck source=/dev/null
+. "${CAPI_LIB_DIR:-/usr/local/lib/capi}"/capi-lib.sh
+# shellcheck source=/dev/null
+. "${CAPI_LIB_DIR:-/usr/local/lib/capi}"/cb-lib.sh
+capi_require terraform jq curl
+: "${CAPI_MACHINE_NAME:?}" "${CAPI_MACHINE_UID:?}"
+# shellcheck source=/dev/null
+. /usr/local/bin/capi-terraform-common
+
+cb_login
+write_tf_vars
+tf_init
+
+if ! state_has_resources; then
+  import_by_uid || capi_log "no VM for this machine yet, terraform will create it"
+fi
+
+tf apply -auto-approve -no-color -state="$STATE_FILE" -var-file="$VARS_FILE"
+
+# The module must output: address (string), vm_id (string); optional: order_id (string).
+out="$(tf output -state="$STATE_FILE" -json)"
+address="$(jq -r '.address.value // empty' <<<"$out")"
+vm_id="$(jq -r '.vm_id.value // empty' <<<"$out")"
+order_id="$(jq -r '.order_id.value // empty' <<<"$out")"
+[ -n "$address" ] || capi_die "the Terraform module has no 'address' output"
+[ -n "$vm_id" ] || capi_die "the Terraform module has no 'vm_id' output"
+
+args=(--address "$address" --output "vmId=$vm_id" --output "address=$address")
+[ -z "$order_id" ] || args+=(--output "orderId=$order_id")
+capi_emit "$(capi_build_output "${args[@]}")"

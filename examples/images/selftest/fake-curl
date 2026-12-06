@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# curl shim for the selftest: forwards the request to mock-cloudbolt.py (no network needed).
+method=GET data=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  case "${args[$i]}" in
+    -X) method="${args[$((i + 1))]}" ;;
+    --data) data="${args[$((i + 1))]}" ;;
+  esac
+done
+url="${args[$((${#args[@]} - 1))]}"
+exec python3 "$(dirname "$0")/mock-cloudbolt.py" "$method" "$url" "$data"

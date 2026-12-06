@@ -1,0 +1,42 @@
+# JobTemplate: ansible-reset
+#
+# Pool delete step: kubeadm reset, removal of Kubernetes state, CNI interfaces and iptables rules,
+# of the provider-id file and of the bootstrap markers, so that the host can be claimed again.
+# Packages and OS preparation are kept. If this step fails the JobHost goes to Quarantined and is
+# never reused until a human fixes it (docs/pool-mode.md).
+#
+# It must be idempotent and is: every task tolerates what is already gone.
+#
+# Same target and credential resolution as ansible-configure (pool: $CAPI_HOST_ADDRESS and
+# /run/capi/host-credentials). Params: ssh_user, ssh_port, ssh_wait_seconds, playbook (default reset.yml),
+# extra_vars_json.
+#
+#   delete:
+#     - name: reset
+#       templateRef: { name: ansible-reset }
+#       timeout: 15m
+#
+# JobTemplates are IMMUTABLE: change = new name (ansible-reset-v2).
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobTemplate
+metadata:
+  name: ansible-reset
+spec:
+  defaultParams:
+    ssh_port: "22"
+    ssh_wait_seconds: "120"
+    playbook: reset.yml
+  template:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: reset
+              image: ghcr.io/willena/clusterapi-job-provider/examples/ansible-configure:dev
+              imagePullPolicy: IfNotPresent
+              command: ["/usr/local/bin/ansible-reset"]
+              resources:
+                requests: {cpu: 100m, memory: 256Mi}
+                limits: {memory: 1Gi}

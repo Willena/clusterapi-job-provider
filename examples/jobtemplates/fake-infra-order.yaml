@@ -1,0 +1,62 @@
+# JobTemplate: fake-infra-order  (CI ONLY)
+#
+# "Orders a VM" as a kindest/node container created through the HOST Docker socket, then runs the CABPK
+# bootstrap data in it without cloud-init (write_files + runcmd, the way the CAPI docker provider does; see
+# docs/development.md and examples/images/lib/cloud-config-to-sh.py). Lets CI run the whole provider without CloudBolt.
+#
+# !!! SECURITY: this Job mounts /var/run/docker.sock from the node (hostPath) and runs as root. Whoever can create
+# !!! such Jobs controls the Docker host. Use it in throw-away CI clusters (kind) only. Never in production.
+#
+# The management cluster must be a kind cluster created with an extraMount of /var/run/docker.sock
+# (test/e2e/kind-config.yaml) and share the Docker network `kind` with the nodes it creates.
+#
+# Idempotent: the container carries the label capi-machine-uid=<CAPI_MACHINE_UID> and is looked up by it.
+# Output: {"addresses":[{"type":"InternalIP","address":"<container ip>"},{"type":"Hostname",...}],
+#          "outputs":{"containerId":"...","address":"...","network":"kind"}}
+#
+# Params (CAPI_PARAM_<NAME>):
+#   k8s_version              REQUIRED, kindest/node tag, e.g. v1.31.4 (must match the KCP / MachineDeployment version)
+#   node_image               full image, overrides kindest/node:<k8s_version>
+#   network                  Docker network (default kind)
+#   control_plane_vip        CLUSTER-reserved static IP of the control-plane endpoint: added as a secondary address
+#                            of the control-plane node's eth0 (single control-plane replica only, no kube-vip / HAProxy)
+#   ignore_preflight_errors  kubeadm --ignore-preflight-errors added to `kubeadm init/join` (CAPD default list)
+#   ready_timeout_seconds    wait for the node container (default 180)
+#   bootstrap_timeout_seconds  bootstrap data execution (default 1200)
+#
+# Typical use:
+#   create: [ { name: order-vm, timeout: 30m, templateRef: { name: fake-infra-order } } ]
+#   delete: [ { name: delete-vm, templateRef: { name: fake-infra-delete } } ]
+#   flavor: kind    # a dynamic machine must set flavor or resources; this recipe ignores them
+#
+# JobTemplates are IMMUTABLE: change = new name (fake-infra-order-v2).
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobTemplate
+metadata:
+  name: fake-infra-order
+spec:
+  defaultParams:
+    network: kind
+    ready_timeout_seconds: "180"
+    bootstrap_timeout_seconds: "1200"
+  template:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: order
+              image: ghcr.io/willena/clusterapi-job-provider/examples/fake-infra:dev
+              imagePullPolicy: IfNotPresent
+              command: ["/usr/local/bin/fake-infra-order"]
+              securityContext:
+                runAsUser: 0
+              volumeMounts:
+                - name: docker-sock
+                  mountPath: /var/run/docker.sock
+          volumes:
+            - name: docker-sock
+              hostPath:
+                path: /var/run/docker.sock
+                type: Socket

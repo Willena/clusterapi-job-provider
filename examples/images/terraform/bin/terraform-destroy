@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# terraform-destroy: destroy the VM. Idempotent and tolerant of lost state.
+#
+#   state present            -> terraform destroy
+#   state lost, VM exists    -> import it by UID, then terraform destroy
+#   afterwards, VM still found by UID in CloudBolt -> decommission it through the API (belt and braces)
+#   nothing found            -> success
+set -euo pipefail
+CAPI_STEP_NAME=terraform-destroy
+# shellcheck source=/dev/null
+. "${CAPI_LIB_DIR:-/usr/local/lib/capi}"/capi-lib.sh
+# shellcheck source=/dev/null
+. "${CAPI_LIB_DIR:-/usr/local/lib/capi}"/cb-lib.sh
+capi_require terraform jq curl
+: "${CAPI_MACHINE_NAME:?}" "${CAPI_MACHINE_UID:?}"
+# shellcheck source=/dev/null
+. /usr/local/bin/capi-terraform-common
+
+cb_login
+write_tf_vars
+tf_init
+
+if ! state_has_resources; then
+  import_by_uid || capi_log "no state and no VM found for this machine"
+fi
+if state_has_resources; then
+  tf destroy -auto-approve -no-color -state="$STATE_FILE" -var-file="$VARS_FILE"
+fi
+
+rc=0
+server="$(cb_find_server)" || rc=$?
+if [ "$rc" -eq 0 ]; then
+  capi_log "VM still exists after terraform destroy, decommissioning through the CloudBolt API"
+  cb_decommission_server "$server" || capi_die "decommission failed"
+elif [ "$rc" -eq 2 ]; then
+  capi_die "cannot query CloudBolt to verify the deletion"
+fi
+
+capi_emit "$(capi_build_output --output destroyed=true)"

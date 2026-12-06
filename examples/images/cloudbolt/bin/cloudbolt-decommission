@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# cloudbolt-decommission: delete the VM of a machine. Idempotent and tolerant of partial state.
+#
+# - an order for this machine still in flight (create cancelled or crashed midway) is awaited first,
+#   otherwise its VM would appear after we looked and leak
+# - the server is found by the vmId output of the order step, else by machine UID
+# - a server that does not exist (or is already HISTORICAL) is success
+set -euo pipefail
+CAPI_STEP_NAME=cloudbolt-decommission
+# shellcheck source=/dev/null
+. "${CAPI_LIB_DIR:-/usr/local/lib/capi}"/capi-lib.sh
+# shellcheck source=/dev/null
+. "${CAPI_LIB_DIR:-/usr/local/lib/capi}"/cb-lib.sh
+
+capi_require curl jq
+: "${CAPI_MACHINE_UID:?}" "${CAPI_MACHINE_NAME:?}"
+cb_login
+
+if order_id="$(cb_find_inflight_order)"; then
+  capi_log "order $order_id is still in flight, waiting for it before deleting"
+  cb_wait_order "$order_id" || capi_log "in-flight order $order_id did not succeed, continuing with what exists"
+fi
+
+order_step="$(capi_param order_step order-vm)"
+vm_id="$(capi_output "$order_step" vmId)"
+
+server=""
+if [ -n "$vm_id" ]; then
+  server="$(cb_server_by_id "$vm_id")" || server=""
+fi
+if [ -z "$server" ]; then
+  rc=0
+  server="$(cb_find_server)" || rc=$?
+  [ "$rc" -ne 2 ] || capi_die "cannot query CloudBolt"
+  [ "$rc" -eq 0 ] || server=""
+fi
+
+if [ -z "$server" ]; then
+  capi_log "no server to delete for machine $CAPI_MACHINE_UID"
+else
+  capi_log "decommissioning $(jq -r .id <<<"$server")"
+  cb_decommission_server "$server" || capi_die "decommission failed"
+fi
+
+capi_emit "$(capi_build_output --output decommissioned=true)"

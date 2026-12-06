@@ -1,0 +1,41 @@
+# Dynamic mode: no hostSelector, so flavor and/or resources are required.
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobMachineTemplate
+metadata:
+  name: sample-dynamic
+spec:
+  template:
+    spec:
+      params:
+        cloudboltGroup: k8s
+        os: ubuntu-22
+      flavor: medium
+      resources:
+        cpu: "4"
+        memory: 16Gi
+        disk: 80Gi
+        extraDisks:
+        - name: etcd
+          size: 50Gi
+        nodeInfo:
+          architecture: amd64
+          operatingSystem: linux
+      state:
+        size: 100Mi
+      create:
+      - name: order-vm
+        timeout: 45m
+        templateRef:
+          name: sample-step
+        params:
+          greeting: ordering
+      - name: configure
+        timeout: 30m
+        templateRef:
+          name: sample-step
+      delete:
+      - name: decommission
+        timeout: 30m
+        continueOnFailure: true
+        templateRef:
+          name: sample-step

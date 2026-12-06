@@ -1,0 +1,37 @@
+---
+- name: Turn swap off now
+  ansible.builtin.command: swapoff -a
+  when: ansible_swaptotal_mb | default(0) | int > 0
+  changed_when: true
+
+- name: Turn swap off at boot (comment fstab entries)
+  ansible.builtin.replace:
+    path: /etc/fstab
+    regexp: '^([^#\n].*\sswap\s.*)$'
+    replace: '# \1'
+
+- name: Load kernel modules at boot
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/k8s.conf
+    content: "{{ os_prep_kernel_modules | join('\n') }}\n"
+    mode: "0644"
+
+- name: Load kernel modules now
+  ansible.builtin.command: "modprobe {{ item }}"
+  loop: "{{ os_prep_kernel_modules }}"
+  changed_when: false
+
+- name: Kubernetes sysctls
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/99-kubernetes.conf
+    content: |
+      {% for k, v in (os_prep_sysctls | combine(os_prep_extra_sysctls)).items() %}
+      {{ k }} = {{ v }}
+      {% endfor %}
+    mode: "0644"
+  register: os_prep_sysctl_file
+
+- name: Apply sysctls
+  ansible.builtin.command: sysctl --system
+  when: os_prep_sysctl_file is changed
+  changed_when: true

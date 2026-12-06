@@ -1,0 +1,10 @@
+---
+# Provided by the recipe from the CAPI_* environment.
+capi_machine_name: ""
+capi_provider_id: ""
+# From CAPI_NODE_LABELS ("k=v,k=v") and CAPI_NODE_TAINTS ("k=v:Effect,k=v:Effect"): the kubelet registers the Node
+# with them (--node-labels, --register-with-taints).
+node_labels: ""
+node_taints: ""
+# Extra kubelet flags appended after the flags above.
+kubelet_extra_args: ""

@@ -1,0 +1,75 @@
+---
+- name: Install kubelet, kubeadm and kubectl
+  when: kubernetes_version | length > 0
+  vars:
+    k8s_version: "{{ kubernetes_version | regex_replace('^v', '') }}"
+    k8s_minor: "v{{ k8s_version.split('.')[0] }}.{{ k8s_version.split('.')[1] }}"
+  block:
+    - name: Debian family packages
+      when: ansible_os_family == 'Debian'
+      block:
+        - name: Prerequisites
+          ansible.builtin.apt:
+            name: [apt-transport-https, ca-certificates, curl, gpg]
+            state: present
+            update_cache: true
+
+        - name: Repository key
+          ansible.builtin.shell: |
+            mkdir -p /etc/apt/keyrings
+            curl -fsSL {{ kubernetes_pkgs_repo_base }}/{{ k8s_minor }}/deb/Release.key | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+          args:
+            creates: "/etc/apt/keyrings/kubernetes-apt-keyring.gpg"
+
+        - name: Repository
+          ansible.builtin.apt_repository:
+            repo: "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] {{ kubernetes_pkgs_repo_base }}/{{ k8s_minor }}/deb/ /"
+            filename: kubernetes
+            state: present
+
+        - name: Packages, pinned to the requested version
+          ansible.builtin.apt:
+            name:
+              - "kubelet={{ k8s_version }}-*"
+              - "kubeadm={{ k8s_version }}-*"
+              - "kubectl={{ k8s_version }}-*"
+            state: present
+            allow_downgrade: true
+            update_cache: true
+
+        - name: Hold the packages
+          ansible.builtin.dpkg_selections:
+            name: "{{ item }}"
+            selection: hold
+          loop: [kubelet, kubeadm, kubectl]
+
+    - name: RHEL family packages
+      when: ansible_os_family == 'RedHat'
+      block:
+        - name: Repository
+          ansible.builtin.yum_repository:
+            name: kubernetes
+            description: Kubernetes
+            baseurl: "{{ kubernetes_pkgs_repo_base }}/{{ k8s_minor }}/rpm/"
+            gpgkey: "{{ kubernetes_pkgs_repo_base }}/{{ k8s_minor }}/rpm/repodata/repomd.xml.key"
+            gpgcheck: true
+            exclude: kubelet kubeadm kubectl cri-tools kubernetes-cni
+
+        - name: Packages, pinned to the requested version
+          ansible.builtin.dnf:
+            name:
+              - "kubelet-{{ k8s_version }}"
+              - "kubeadm-{{ k8s_version }}"
+              - "kubectl-{{ k8s_version }}"
+            state: present
+            disable_excludes: kubernetes
+
+- name: kubeadm and kubelet are installed
+  ansible.builtin.command: "{{ item }}"
+  loop: ["kubeadm version -o short", "kubelet --version"]
+  changed_when: false
+
+- name: kubelet enabled (it is started by kubeadm, not here)
+  ansible.builtin.systemd:
+    name: kubelet
+    enabled: true

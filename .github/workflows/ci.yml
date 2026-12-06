@@ -1,0 +1,134 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (fmt, vet, generated files)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "These files are not gofmt-ed:"; echo "$unformatted"; exit 1
+          fi
+      - run: go mod tidy && git diff --exit-code go.mod go.sum
+      - run: make vet
+      - name: vet e2e scaffold
+        run: go vet -tags e2e ./test/e2e/...
+      - name: generated code and manifests are up to date
+        run: |
+          make generate manifests
+          git diff --exit-code api config
+
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test -race -covermode=atomic ./...
+
+  examples:
+    name: Examples
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: sudo apt-get update && sudo apt-get install -y jq python3-yaml
+      - run: make examples-test
+
+  release-assets:
+    name: Release assets render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: make release IMG=ghcr.io/willena/clusterapi-job-provider:ci VERSION=v0.0.0-ci
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clusterctl-assets
+          path: out/
+
+  images:
+    name: Image ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    needs: [verify, test, examples]
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: manager
+            image: ghcr.io/willena/clusterapi-job-provider
+            context: .
+            file: Dockerfile
+          - name: ansible-configure
+            image: ghcr.io/willena/clusterapi-job-provider/examples/ansible-configure
+            context: examples
+            file: examples/images/ansible-configure/Dockerfile
+          - name: host-power
+            image: ghcr.io/willena/clusterapi-job-provider/examples/host-power
+            context: examples
+            file: examples/images/host-power/Dockerfile
+          - name: cloudbolt
+            image: ghcr.io/willena/clusterapi-job-provider/examples/cloudbolt
+            context: examples
+            file: examples/images/cloudbolt/Dockerfile
+          - name: terraform
+            image: ghcr.io/willena/clusterapi-job-provider/examples/terraform
+            context: examples
+            file: examples/images/terraform/Dockerfile
+          - name: fake-infra
+            image: ghcr.io/willena/clusterapi-job-provider/examples/fake-infra
+            context: examples
+            file: examples/images/fake-infra/Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ matrix.image }}
+          tags: |
+            type=edge,branch=main
+            type=sha
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}

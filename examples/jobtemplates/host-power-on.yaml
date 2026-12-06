@@ -1,0 +1,58 @@
+# JobTemplate: host-power-on
+#
+# Pool create step, BEFORE ansible-configure: powers the claimed host on through its BMC and waits for its SSH
+# port, so that `configure` finds a booted host. Does nothing when the host is already on. Pair it with
+# host-power-off (delete step) when released hosts are kept powered off between two claims:
+#
+#   create:
+#     - { name: power-on,  timeout: 15m, templateRef: { name: host-power-on } }
+#     - { name: configure, timeout: 30m, templateRef: { name: ansible-configure } }
+#   delete:
+#     - { name: reset,     timeout: 15m, templateRef: { name: ansible-reset } }
+#     - { name: power-off, timeout: 10m, templateRef: { name: host-power-off } }
+#
+# Where the BMC is: JobHost.spec.vars.bmc_address (CAPI_HOST_VAR_BMC_ADDRESS), or the bmc_address param.
+# Credentials: keys of the JobHost credentials Secret (mounted at /run/capi/host-credentials by the controller):
+#   bmc-username, bmc-password, optional bmc-ca.crt (Redfish TLS), next to the ssh-privatekey of the Ansible recipes:
+#   kubectl create secret generic host-21-ssh --from-file=ssh-privatekey=./id_ed25519 --from-literal=username=ubuntu \
+#     --from-literal=bmc-username=capi --from-literal=bmc-password=...
+#
+# Params (CAPI_PARAM_<NAME>), precedence defaultParams < JobMachineTemplate.params < step.params:
+#   backend                  redfish (default) | ipmi. Add your own in the image, see images/host-power/bin/host-power
+#   bmc_address              override of host var bmc_address. Redfish: host or host:port or a full http(s):// URL
+#   bmc_username             override of host var bmc_username / Secret key bmc-username
+#   bmc_insecure             true to skip the BMC TLS verification (labs only, default false)
+#   redfish_system           Redfish system path, default: the first one of /redfish/v1/Systems
+#   ipmi_port                default 623
+#   power_timeout_seconds    wait for the power state to be On (default 120)
+#   boot_wait_seconds        wait for the SSH port after power on (default 600, 0 = do not wait)
+#   ssh_port                 port to wait for (default 22)
+#   target_address           override of the address to wait for (default $CAPI_HOST_ADDRESS)
+#
+# Output: {"outputs":{"power":"on","backend":"redfish"}}
+#
+# JobTemplates are IMMUTABLE: change = new name (host-power-on-v2).
+apiVersion: infrastructure.cluster.x-k8s.io/v1alpha1
+kind: JobTemplate
+metadata:
+  name: host-power-on
+spec:
+  defaultParams:
+    backend: redfish
+    power_timeout_seconds: "120"
+    boot_wait_seconds: "600"
+    ssh_port: "22"
+  template:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: power
+              image: ghcr.io/willena/clusterapi-job-provider/examples/host-power:dev
+              imagePullPolicy: IfNotPresent
+              command: ["/usr/local/bin/host-power", "on"]
+              resources:
+                requests: {cpu: 50m, memory: 64Mi}
+                limits: {memory: 256Mi}

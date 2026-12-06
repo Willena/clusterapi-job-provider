@@ -1,0 +1,21 @@
+---
+# Host preparation for a Cluster API node. Run by the `ansible-configure` recipe.
+#
+# This playbook deliberately does NOT run `kubeadm init` / `kubeadm join`, generate certificates or
+# place the kube-vip static pod: CABPK (the bootstrap data) and KCP own those. See README.md.
+#
+# Variables (the recipe passes the capi_* ones from the CAPI_* environment):
+#   capi_machine_name, capi_machine_uid, capi_cluster_name, capi_role, capi_provider_id,
+#   capi_failure_domain, kubernetes_version, bootstrap_method (runner | cloud-init | none),
+#   node_labels, node_taints (kubelet --node-labels / --register-with-taints format, from CAPI_NODE_LABELS / CAPI_NODE_TAINTS)
+- name: Prepare the host and deliver the bootstrap data
+  hosts: all
+  become: true
+  gather_facts: true
+  any_errors_fatal: true
+  roles:
+    - os-prep
+    - containerd
+    - kubelet-kubeadm-packages
+    - node-identity
+    - bootstrap-data
